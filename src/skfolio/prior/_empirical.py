@@ -340,6 +340,9 @@ class EmpiricalPrior(BasePrior):
             covariance=covariance,
             returns=returns,  # ty: ignore[invalid-argument-type]
         )
+        factor = getattr(self.covariance_estimator_, "cholesky_", None)
+        if not self.is_log_normal and factor is not None:
+            self.return_distribution_._cache_cholesky(factor)
         return self
 
     def _warn_zero_fill(self, missing: BoolArray) -> None:

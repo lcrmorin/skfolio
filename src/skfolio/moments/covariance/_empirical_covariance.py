@@ -16,6 +16,7 @@ import numpy as np
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
+from skfolio.moments._cholesky import _cholesky_modify, _try_cholesky
 from skfolio.moments._empirical import _RollingWindow
 from skfolio.moments.covariance._base import BaseCovariance
 from skfolio.typing import ArrayLike, FloatArray
@@ -80,12 +81,22 @@ class EmpiricalCovariance(BaseCovariance):
         Maximum number of iterations of the Higham (2002) algorithm.
         The default value is `100`.
 
+    store_cholesky : bool, default=False
+        Store and incrementally update a Cholesky factor for scoring, linear
+        solves and prior optimization. Disabled by default because rank-one
+        modifications can cost more than a batch factorization for small matrices.
+        Singular moments, unstable downdates and covariance repair use rebuilds.
+
     Attributes
     ----------
     covariance_ : ndarray of shape (n_assets, n_assets)
         Estimated covariance matrix. During incremental warmup it contains NaN:
         at least ``ddof + 1`` observations are needed, and at least two when
         centering. Batch ``fit`` still requires an estimable covariance.
+
+    cholesky_ : ndarray of shape (n_assets, n_assets) or None
+        Read-only lower factor of `covariance_` when `store_cholesky=True` and
+        an exact finite factor is available. None during warmup or otherwise.
 
     location_ : ndarray of shape (n_assets,)
         Estimated location, i.e. the estimated mean.
@@ -119,6 +130,12 @@ class EmpiricalCovariance(BaseCovariance):
     _scatter: FloatArray
     _window: _RollingWindow | None
     _since_refresh: int
+    cholesky_: FloatArray | None
+    _raw_cholesky: FloatArray | None
+    _factor_covariance: FloatArray
+    _factor_updates: int
+    _factor_rebuilds: int
+    _factor_updates_since_rebuild: int
 
     def __init__(
         self,
@@ -128,6 +145,7 @@ class EmpiricalCovariance(BaseCovariance):
         nearest: bool = True,
         higham: bool = False,
         higham_max_iteration: int = 100,
+        store_cholesky: bool = False,
     ) -> None:
         super().__init__(
             assume_centered=assume_centered,
@@ -137,6 +155,7 @@ class EmpiricalCovariance(BaseCovariance):
         )
         self.window_size = window_size
         self.ddof = ddof
+        self.store_cholesky = store_cholesky
 
     def fit(
         self,
@@ -238,6 +257,12 @@ class EmpiricalCovariance(BaseCovariance):
             if self.window_size is not None:
                 self._window = _RollingWindow(self.window_size, X.shape[1])
                 self._window.append(X)
+        raw_moment = covariance * (n_observations - self.ddof)
+        self._factor_updates = self._factor_rebuilds = 0
+        self._factor_updates_since_rebuild = 0
+        self._store_factor(
+            raw_moment=raw_moment, denominator=n_observations - self.ddof
+        )
         return self
 
     def partial_fit(self, X: ArrayLike, y: None = None) -> EmpiricalCovariance:
@@ -288,6 +313,8 @@ class EmpiricalCovariance(BaseCovariance):
         n_new, n_assets = X.shape
         window = None if first_call else self._window
         since_refresh = 0 if first_call else self._since_refresh
+        modifications = []
+        candidate_factor = None if first_call else self._raw_cholesky
         rebuild = first_call or (
             self.window_size is not None and n_new >= self.window_size
         )
@@ -312,6 +339,19 @@ class EmpiricalCovariance(BaseCovariance):
                 if len(expired):
                     removed_mean, removed_scatter = _centered_moments(expired - origin)
                     remaining = count - len(expired)
+                    if self.store_cholesky:
+                        if self.assume_centered:
+                            modifications.extend((row, True) for row in expired)
+                        else:
+                            deviations = expired - origin - removed_mean
+                            modifications.extend((row, True) for row in deviations)
+                            modifications.append(
+                                (
+                                    (removed_mean - mean)
+                                    * np.sqrt(count * len(expired) / remaining),
+                                    True,
+                                )
+                            )
                     delta = removed_mean - mean
                     scatter = (
                         scatter
@@ -322,6 +362,16 @@ class EmpiricalCovariance(BaseCovariance):
                     count = remaining
             incoming_mean, incoming_scatter = _centered_moments(X - origin)
             delta = incoming_mean - mean
+            if self.store_cholesky:
+                if self.assume_centered:
+                    modifications.extend((row, False) for row in X)
+                else:
+                    modifications.extend(
+                        (row, False) for row in X - origin - incoming_mean
+                    )
+                    modifications.append(
+                        (delta * np.sqrt(count * n_new / (count + n_new)), False)
+                    )
             scatter = (
                 scatter
                 + incoming_scatter
@@ -339,6 +389,24 @@ class EmpiricalCovariance(BaseCovariance):
             if self.assume_centered:
                 covariance += count * np.outer(location, location)
             covariance /= count - self.ddof
+        # The raw factor is independent of positive-definite output repair.
+        raw_moment = scatter.copy()
+        if self.assume_centered:
+            raw_moment += count * np.outer(location, location)
+        if (
+            self.store_cholesky
+            and candidate_factor is not None
+            and not (rebuild or refresh)
+        ):
+            try:
+                for vector, subtract in modifications:
+                    candidate_factor = _cholesky_modify(
+                        candidate_factor, vector, subtract=subtract
+                    )
+            except np.linalg.LinAlgError:
+                candidate_factor = None
+        else:
+            candidate_factor = None
         # Validate/repair a copy; repairs must never become the next raw moment.
         self._set_covariance(covariance)
         if first_call:
@@ -348,6 +416,8 @@ class EmpiricalCovariance(BaseCovariance):
                 else _RollingWindow(self.window_size, n_assets)
             )
             self.n_samples_seen_ = 0
+            self._factor_updates = self._factor_rebuilds = 0
+            self._factor_updates_since_rebuild = 0
         if window is not None:
             window.append(X)
         self._origin, self._mean, self._scatter = origin, mean, scatter
@@ -358,7 +428,48 @@ class EmpiricalCovariance(BaseCovariance):
         self.n_samples_seen_ += n_new
         self.n_observations_ = count
         self.location_ = np.zeros(n_assets) if self.assume_centered else location
+        self._store_factor(
+            raw_moment=raw_moment,
+            denominator=count - self.ddof,
+            candidate=candidate_factor,
+        )
         return self
+
+    def _store_factor(
+        self,
+        *,
+        raw_moment: FloatArray,
+        denominator: float,
+        candidate: FloatArray | None = None,
+    ) -> None:
+        """Keep raw/output factors separate and rebuild after repair or instability."""
+        self.cholesky_ = None
+        self._raw_cholesky = None
+        if not self.store_cholesky:
+            return
+        self._factor_covariance = self.covariance_.copy()
+        if denominator <= 0 or not np.isfinite(self.covariance_).all():
+            return
+        # Also bound accumulation error for expanding streams with no window refresh.
+        if self._factor_updates_since_rebuild >= 256:
+            candidate = None
+        if candidate is None:
+            self._factor_updates_since_rebuild = 0
+            self._factor_rebuilds += 1
+            candidate = _try_cholesky(raw_moment)
+        else:
+            self._factor_updates += 1
+            self._factor_updates_since_rebuild += 1
+        self._raw_cholesky = candidate
+        if candidate is not None and np.array_equal(
+            raw_moment / denominator, self.covariance_
+        ):
+            factor = candidate / np.sqrt(denominator)
+        else:
+            factor = _try_cholesky(self.covariance_)
+        if factor is not None:
+            factor.setflags(write=False)
+        self.cholesky_ = factor
 
 
 def _centered_moments(X: FloatArray) -> tuple[FloatArray, FloatArray]:
