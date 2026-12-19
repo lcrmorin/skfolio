@@ -89,6 +89,57 @@ and a denoising method to estimate the covariance matrix:
     print(model.return_distribution_)
 
 
+Incremental empirical estimates
+===============================
+
+The default :class:`EmpiricalPrior` supports both batch and online estimation.
+``fit(X)`` resets the learned state; ``partial_fit(X_new)`` adds new observations.
+Pass either a two-dimensional one-row array or a block of new rows, in chronological
+order. Do not pass an overlapping window to ``partial_fit``: it would count those
+observations again.
+
+With ``window_size=None``, :class:`~skfolio.moments.EmpiricalMu` and
+:class:`~skfolio.moments.EmpiricalCovariance` use all observations since the reset.
+A fixed ``window_size`` retains only the most recent observations across calls.
+For example, continuing the dataset above with a 252-observation window:
+
+.. code-block:: python
+
+    from skfolio.moments import EmpiricalCovariance, EmpiricalMu
+
+    model = EmpiricalPrior(
+        mu_estimator=EmpiricalMu(window_size=252),
+        covariance_estimator=EmpiricalCovariance(window_size=252),
+        max_history=252,
+    )
+    model.fit(X.iloc[:252])
+    for start in range(252, len(X), 21):
+        model.partial_fit(X.iloc[start:start + 21])
+
+``max_history`` limits stored scenarios only; set both moment estimators' windows
+explicitly when all three should cover the same observations. The moment estimators
+use bounded memory for rolling windows and do not retain raw data in expanding mode;
+the prior still retains scenarios up to ``max_history`` (all history by default).
+
+Incremental empirical estimation currently requires finite, unweighted returns in
+a fixed asset order. Weighted covariance remains available through ``fit``; a
+weighted fit cannot be continued through the unweighted ``partial_fit`` method.
+Missing-data handling and changing universes require suitable estimators such as
+:class:`~skfolio.moments.EWMu` and :class:`~skfolio.moments.EWCovariance`.
+
+Covariance is NaN during incremental startup until there are more observations than
+``ddof`` and at least two observations when centering. Use a sufficiently large
+initial batch before portfolio optimization. Changing ``window_size``, ``ddof`` or
+``assume_centered`` requires a new ``fit``. Constant assets still raise the existing
+nonpositive-variance error after warmup.
+
+Rolling covariance updates periodically rebuild the centered moments from their
+buffer to control numerical drift. Positive-definite repair remains unchanged and
+can dominate runtime. The reproducible ``benchmarks/benchmark_incremental_empirical.py``
+script compares row/block updates with repeated batch fits, checks numerical agreement,
+and reports timings without imposing hardware-dependent speed thresholds.
+
+
 Black & Litterman
 *****************
 

@@ -803,9 +803,9 @@ class TestOnlineScore:
 
     def test_no_partial_fit_raises(self, X):
         """Raises TypeError when the estimator lacks partial_fit."""
-        from skfolio.moments import EmpiricalCovariance
+        from skfolio.moments import LedoitWolf
 
-        est = EmpiricalCovariance()
+        est = LedoitWolf()
         with pytest.raises(TypeError, match="partial_fit"):
             online_score(est, X, warmup_size=400, test_size=50)
 

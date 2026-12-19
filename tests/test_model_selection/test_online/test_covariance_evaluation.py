@@ -224,12 +224,12 @@ class TestOnlineCovarianceForecastEvaluation:
             )
 
     def test_no_partial_fit_raises(self):
-        from skfolio.moments import EmpiricalCovariance
+        from skfolio.moments import LedoitWolf
 
         X = np.random.default_rng(0).standard_normal((300, 3))
         with pytest.raises(TypeError, match="partial_fit"):
             online_covariance_forecast_evaluation(
-                EmpiricalCovariance(),
+                LedoitWolf(),
                 X,
                 warmup_size=100,
             )

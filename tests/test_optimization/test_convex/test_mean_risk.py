@@ -2504,11 +2504,18 @@ class TestPartialFit:
         model.partial_fit(X_arr[split:])
         assert not np.array_equal(model.weights_, weights_after_fit)
 
-    def test_default_prior_raises(self, X):
-        """partial_fit raises when prior lacks partial_fit support."""
-        model = MeanRisk()
-        with pytest.raises(TypeError, match="partial_fit"):
-            model.partial_fit(np.asarray(X))
+    def test_default_prior_matches_batch(self, X_tiny):
+        """The default empirical moments now support incremental optimization."""
+        X_arr = np.asarray(X_tiny)
+        split = len(X_arr) // 2
+        model = MeanRisk().fit(X_arr[:split]).partial_fit(X_arr[split:])
+        ref = MeanRisk().fit(X_arr)
+        np.testing.assert_allclose(model.weights_, ref.weights_, atol=1e-6)
+        np.testing.assert_allclose(
+            model.prior_estimator_.return_distribution_.covariance,
+            ref.prior_estimator_.return_distribution_.covariance,
+            atol=1e-14,
+        )
 
     @pytest.mark.parametrize(
         "name,estimator",

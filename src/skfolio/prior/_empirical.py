@@ -181,7 +181,10 @@ class EmpiricalPrior(BasePrior):
         Each call updates the internal state with new observations.
 
         Both `mu_estimator` and `covariance_estimator` must implement
-        `partial_fit` for this method to work.
+        `partial_fit` for this method to work. The default empirical estimators
+        support finite, unweighted data in a fixed asset universe. To use a
+        rolling estimation window, set `window_size` on both estimators;
+        `max_history` only limits the stored return scenarios, not the moments.
 
         Parameters
         ----------

@@ -7,7 +7,7 @@ import pytest
 from sklearn import config_context
 
 from skfolio import RiskMeasure
-from skfolio.moments import EWCovariance, EWMu, ImpliedCovariance
+from skfolio.moments import EWCovariance, EWMu, ImpliedCovariance, LedoitWolf
 from skfolio.optimization import MeanRisk
 from skfolio.prior import EmpiricalPrior
 
@@ -232,7 +232,7 @@ class TestPartialFit:
 
     def test_non_incremental_estimator_raises(self, X):
         """partial_fit raises when sub-estimators lack partial_fit."""
-        model = EmpiricalPrior()
+        model = EmpiricalPrior(covariance_estimator=LedoitWolf())
         with pytest.raises(TypeError, match="partial_fit"):
             model.partial_fit(np.asarray(X))
 
