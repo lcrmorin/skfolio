@@ -150,7 +150,15 @@ def test_prior_rejects_incompatible_estimators_and_bad_schema():
     with pytest.raises(ValueError, match="Explicit moment estimators"):
         EmpiricalPrior(mu_estimator=EmpiricalMu(), allow_new_assets=True).fit(X)
     with config_context(enable_metadata_routing=True):
-        model = EmpiricalPrior(allow_new_assets=True).fit(X)
+        model = EmpiricalPrior(
+            allow_new_assets=True,
+            mu_estimator=EmpiricalMu(allow_new_assets=True).set_partial_fit_request(
+                active_mask=True
+            ),
+            covariance_estimator=EmpiricalCovariance(
+                allow_new_assets=True
+            ).set_partial_fit_request(active_mask=True),
+        ).fit(X)
         before = pickle.dumps(model)
         with pytest.raises(ValueError, match="original order"):
             model.partial_fit(X[["B", "A"]])

@@ -164,3 +164,42 @@ def test_expanding_factor_periodic_refresh():
         rtol=1e-12,
         atol=1e-13,
     )
+
+
+def test_ill_conditioned_rolling_solves_have_small_backward_error():
+    rng = np.random.default_rng(18)
+    X = rng.normal(size=(350, 4))
+    X[:, -1] = X[:, 0] + 1e-3 * X[:, -1]
+    model = EmpiricalCovariance(window_size=31, store_cholesky=True).fit(X[:31])
+    for stop in range(32, len(X) + 1):
+        model.partial_fit(X[stop - 1 : stop])
+        solution = model.solve(np.ones(4))
+        scale = np.linalg.norm(model.covariance_) * np.linalg.norm(solution) + 2
+        residual = np.linalg.norm(model.covariance_ @ solution - np.ones(4)) / scale
+        assert residual < 1e-12
+        np.testing.assert_allclose(
+            model.cholesky_ @ model.cholesky_.T,
+            np.cov(X[stop - 31 : stop], rowvar=False),
+            rtol=1e-12,
+            atol=1e-13,
+        )
+
+
+def test_large_block_rebuilds_instead_of_accumulating_rank_error(monkeypatch):
+    X = np.random.default_rng(116).normal(size=(340, 4))
+    model = EmpiricalCovariance(store_cholesky=True).fit(X[:30])
+
+    def fail(*args, **kwargs):
+        raise AssertionError("A large block should rebuild the factor directly")
+
+    monkeypatch.setattr(
+        "skfolio.moments.covariance._empirical_covariance._cholesky_modify", fail
+    )
+    model.partial_fit(X[30:])
+    assert model._factor_updates_since_rebuild == 0
+    np.testing.assert_allclose(
+        model.cholesky_ @ model.cholesky_.T,
+        np.cov(X, rowvar=False),
+        rtol=1e-12,
+        atol=1e-13,
+    )

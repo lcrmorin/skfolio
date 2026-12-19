@@ -14,6 +14,7 @@ import numbers
 from typing import ClassVar
 
 import numpy as np
+import sklearn.utils as sku
 import sklearn.utils.metadata_routing as skm
 
 from skfolio.moments._cholesky import _cholesky_modify, _try_cholesky
@@ -132,12 +133,12 @@ class EmpiricalCovariance(BaseCovariance):
     # TODO: Remove WARN after an announced transition to explicit weight requests.
     __metadata_request__fit: ClassVar[dict[str, str | bool]] = {
         "sample_weight": skm.WARN,
-        "active_mask": True,
+        "active_mask": False,
     }
 
     __metadata_request__partial_fit: ClassVar[dict[str, str | bool]] = {
         "sample_weight": skm.WARN,
-        "active_mask": True,
+        "active_mask": False,
     }
 
     n_samples_seen_: int
@@ -205,7 +206,8 @@ class EmpiricalCovariance(BaseCovariance):
             ignore them silently.
 
         active_mask : array-like of shape (n_observations, n_assets), optional
-            Structural membership, requested by default through metadata routing.
+            Structural membership. Request it explicitly when using metadata routing;
+            masks must refer to the same asset columns as this estimator.
             False clears the asset's accumulated history. Returning assets warm up
             again. NaN with True skips that observation without declaring an exit.
 
@@ -255,7 +257,8 @@ class EmpiricalCovariance(BaseCovariance):
             through a parent estimator.
 
         active_mask : array-like of shape (n_observations, n_assets), optional
-            Structural membership, requested by default through metadata routing.
+            Structural membership. Request it explicitly when using metadata routing;
+            masks must refer to the same asset columns as this estimator.
             False clears the asset's accumulated history. Returning assets warm up
             again. NaN with True skips that observation without declaring an exit.
 
@@ -314,6 +317,11 @@ class EmpiricalCovariance(BaseCovariance):
             if sample_weight is None
             else _validate_sample_weight(sample_weight, n_observations=len(X))
         )
+        retained_weights = (
+            weights if self.window_size is None else weights[-self.window_size :]
+        )
+        if reset and not np.any(retained_weights > 0):
+            raise ValueError("sample_weight must contain at least one positive weight.")
         mask = _validate_mask(X=X, mask=active_mask, name="active_mask")
         previous_masked = None if first_call else self._masked_summary
         if (
@@ -368,19 +376,9 @@ class EmpiricalCovariance(BaseCovariance):
             covariance = raw_moment / denominator
         else:
             covariance = np.full((X.shape[1], X.shape[1]), np.nan)
-        candidate = None
-        if (
-            self.store_cholesky
-            and not rebuilt
-            and previous is not None
-            and self._raw_cholesky is not None
-        ):
-            candidate = self._raw_cholesky * np.sqrt(previous.scale / state.scale)
-            try:
-                for vector, subtract in modifications:
-                    candidate = _cholesky_modify(candidate, vector, subtract=subtract)
-            except np.linalg.LinAlgError:
-                candidate = None
+        candidate = self._factor_candidate(
+            previous=previous, state=state, modifications=modifications, rebuilt=rebuilt
+        )
         self._set_covariance(covariance)
         if first_call:
             self.n_samples_seen_ = 0
@@ -407,6 +405,32 @@ class EmpiricalCovariance(BaseCovariance):
         )
         return self
 
+    def _factor_candidate(
+        self,
+        *,
+        previous: _EmpiricalSummary | None,
+        state: _EmpiricalSummary,
+        modifications: list[tuple[FloatArray, bool]],
+        rebuilt: bool,
+    ) -> FloatArray | None:
+        """Apply centered rank updates, leaving rebuilding to the storage step."""
+        candidate = None
+        self._candidate_rank_updates = len(modifications)
+        if (
+            self.store_cholesky
+            and not rebuilt
+            and previous is not None
+            and self._raw_cholesky is not None
+            and self._factor_updates_since_rebuild + len(modifications) < 256
+        ):
+            candidate = self._raw_cholesky * np.sqrt(previous.scale / state.scale)
+            try:
+                for vector, subtract in modifications:
+                    candidate = _cholesky_modify(candidate, vector, subtract=subtract)
+            except np.linalg.LinAlgError:
+                candidate = None
+        return candidate
+
     def _store_factor(
         self,
         *,
@@ -431,7 +455,7 @@ class EmpiricalCovariance(BaseCovariance):
             candidate = _try_cholesky(raw_moment)
         else:
             self._factor_updates += 1
-            self._factor_updates_since_rebuild += 1
+            self._factor_updates_since_rebuild += self._candidate_rank_updates
         self._raw_cholesky = candidate
         if candidate is not None and np.array_equal(
             raw_moment / denominator, self.covariance_
@@ -508,3 +532,9 @@ class EmpiricalCovariance(BaseCovariance):
             else self.n_samples_seen_
         )
         return self
+
+    def __sklearn_tags__(self) -> sku.Tags:
+        """Declare support for missing observations and inactive assets."""
+        tags = super().__sklearn_tags__()
+        tags.input_tags.allow_nan = True
+        return tags

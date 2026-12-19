@@ -5,6 +5,7 @@ import warnings
 import numpy as np
 import pytest
 from sklearn import config_context
+from sklearn.utils import get_tags
 
 from skfolio.moments import EmpiricalCovariance, EmpiricalMu
 from skfolio.prior import EmpiricalPrior
@@ -121,7 +122,19 @@ def test_missing_prior_routing_and_nonfinite_rejection():
     X[15, 1] = np.nan
     with config_context(enable_metadata_routing=True), warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        model = EmpiricalPrior(max_history=10).fit(X[:20], active_mask=mask[:20])
+        mu = (
+            EmpiricalMu()
+            .set_fit_request(active_mask=True)
+            .set_partial_fit_request(active_mask=True)
+        )
+        cov = (
+            EmpiricalCovariance()
+            .set_fit_request(active_mask=True)
+            .set_partial_fit_request(active_mask=True)
+        )
+        model = EmpiricalPrior(
+            mu_estimator=mu, covariance_estimator=cov, max_history=10
+        ).fit(X[:20], active_mask=mask[:20])
         model.partial_fit(X[20:], active_mask=mask[20:])
     assert np.isfinite(model.return_distribution_.covariance).all()
     assert np.isfinite(model.return_distribution_.returns).all()
@@ -129,3 +142,40 @@ def test_missing_prior_routing_and_nonfinite_rejection():
     with pytest.raises(ValueError):
         model.covariance_estimator_.partial_fit([[np.inf, 0, 0]])
     np.testing.assert_array_equal(model.covariance_estimator_.covariance_, before)
+
+
+@pytest.mark.parametrize("estimator", [EmpiricalMu, EmpiricalCovariance])
+def test_missing_window_recovers_after_dominant_and_zero_weights(estimator):
+    X = np.random.default_rng(108).normal(size=(20, 3))
+    X[1, 1] = np.nan
+    weights = np.r_[1e100, np.ones(8), np.zeros(5), np.ones(6)]
+    model = estimator(window_size=5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        for i in range(len(X)):
+            model.partial_fit(X[i : i + 1], sample_weight=weights[i : i + 1])
+            if i == 13:
+                output = (
+                    model.mu_ if isinstance(model, EmpiricalMu) else model.covariance_
+                )
+                assert np.isnan(output).all()
+    mu, cov = reference(X, weights, np.ones(X.shape, dtype=bool), window=5)
+    output = model.mu_ if isinstance(model, EmpiricalMu) else model.covariance_
+    np.testing.assert_allclose(
+        output, mu if isinstance(model, EmpiricalMu) else cov, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("estimator", [EmpiricalMu, EmpiricalCovariance])
+def test_missing_data_support_is_advertised(estimator):
+    assert get_tags(estimator()).input_tags.allow_nan
+
+
+@pytest.mark.parametrize("estimator", [EmpiricalMu, EmpiricalCovariance])
+@pytest.mark.parametrize("missing", [False, True])
+def test_batch_rejects_zero_weight_window_consistently(estimator, missing):
+    X = np.random.default_rng(108).normal(size=(10, 3))
+    if missing:
+        X[6, 1] = np.nan
+    with pytest.raises(ValueError, match="positive weight"):
+        estimator(window_size=5).fit(X, sample_weight=np.r_[np.ones(5), np.zeros(5)])

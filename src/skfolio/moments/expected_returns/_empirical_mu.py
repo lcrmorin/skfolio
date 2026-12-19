@@ -13,6 +13,7 @@ import copy
 from typing import ClassVar
 
 import numpy as np
+import sklearn.utils as sku
 import sklearn.utils.metadata_routing as skm
 
 from skfolio.moments._empirical import (
@@ -61,23 +62,24 @@ class EmpiricalMu(BaseMu):
         Total number of observations processed since the last reset.
 
     n_observations_ : int
-        Number of observations currently contributing to the estimate.
+        Number of retained rows, including missing and zero-weight rows.
+        Per-asset and per-pair effective sample sizes can be smaller.
 
     n_features_in_ : int
-        Number of assets seen during `fit`.
+        Current number of assets, including appended names when enabled.
 
     feature_names_in_ : ndarray of shape (`n_features_in_`,)
-        Names of assets seen during `fit`. Defined only when `X`
+        Current asset names. Defined only when `X`
         has assets names that are all strings.
     """
 
     __metadata_request__fit: ClassVar[dict[str, str | bool]] = {
         "sample_weight": skm.WARN,
-        "active_mask": True,
+        "active_mask": False,
     }
     __metadata_request__partial_fit: ClassVar[dict[str, str | bool]] = {
         "sample_weight": skm.WARN,
-        "active_mask": True,
+        "active_mask": False,
     }
     n_samples_seen_: int
     n_observations_: int
@@ -119,7 +121,8 @@ class EmpiricalMu(BaseMu):
             partial-fit request to route weights through a parent estimator.
 
         active_mask : array-like of shape (n_observations, n_assets), optional
-            Structural membership, requested by default through metadata routing.
+            Structural membership. Request it explicitly when using metadata routing;
+            masks must refer to the same asset columns as this estimator.
             False clears the asset's accumulated history. Returning assets warm up
             again. NaN with True skips that observation without declaring an exit.
 
@@ -159,7 +162,8 @@ class EmpiricalMu(BaseMu):
             partial-fit request to route weights through a parent estimator.
 
         active_mask : array-like of shape (n_observations, n_assets), optional
-            Structural membership, requested by default through metadata routing.
+            Structural membership. Request it explicitly when using metadata routing;
+            masks must refer to the same asset columns as this estimator.
             False clears the asset's accumulated history. Returning assets warm up
             again. NaN with True skips that observation without declaring an exit.
 
@@ -212,6 +216,11 @@ class EmpiricalMu(BaseMu):
             if sample_weight is None
             else _validate_sample_weight(sample_weight, n_observations=len(X))
         )
+        retained_weights = (
+            weights if self.window_size is None else weights[-self.window_size :]
+        )
+        if reset and not np.any(retained_weights > 0):
+            raise ValueError("sample_weight must contain at least one positive weight.")
         mask = _validate_mask(X=X, mask=active_mask, name="active_mask")
         previous_masked = None if first_call else self._masked_summary
         if (
@@ -309,3 +318,9 @@ class EmpiricalMu(BaseMu):
             else self.n_samples_seen_
         )
         return self
+
+    def __sklearn_tags__(self) -> sku.Tags:
+        """Declare support for missing observations and inactive assets."""
+        tags = super().__sklearn_tags__()
+        tags.input_tags.allow_nan = True
+        return tags
