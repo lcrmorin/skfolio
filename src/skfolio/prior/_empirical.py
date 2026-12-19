@@ -225,13 +225,17 @@ class EmpiricalPrior(BasePrior):
         router = (
             skm.MetadataRouter(owner=self.__class__.__name__)
             .add(
-                mu_estimator=self.mu_estimator,
+                mu_estimator=self.mu_estimator
+                if self.mu_estimator is not None
+                else EmpiricalMu(),
                 method_mapping=skm.MethodMapping()
                 .add(caller="fit", callee="fit")
                 .add(caller="partial_fit", callee="partial_fit"),
             )
             .add(
-                covariance_estimator=self.covariance_estimator,
+                covariance_estimator=self.covariance_estimator
+                if self.covariance_estimator is not None
+                else EmpiricalCovariance(),
                 method_mapping=skm.MethodMapping()
                 .add(caller="fit", callee="fit")
                 .add(caller="partial_fit", callee="partial_fit"),

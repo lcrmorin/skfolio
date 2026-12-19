@@ -22,9 +22,11 @@ from skfolio.moments._empirical import (
     _RollingWindow,
     _advance_summary,
 )
+from skfolio.moments._empirical_missing import _MaskedSummary, _advance_masked
 from skfolio.moments.covariance._base import BaseCovariance
 from skfolio.typing import ArrayLike, FloatArray
 from skfolio.utils.tools import (
+    _validate_mask,
     _validate_positive_integer,
     _validate_sample_weight,
 )
@@ -34,7 +36,7 @@ class EmpiricalCovariance(BaseCovariance):
     r"""Empirical Covariance estimator.
 
     ``fit`` resets the estimate; ``partial_fit`` updates it with weighted or unweighted,
-    finite observations in a fixed asset order. Incremental updates maintain
+    observations in a fixed asset order. NaNs are skipped pairwise; infinities are rejected. Incremental updates maintain
     centered second moments, independently of any positive-definite repair.
 
     Parameters
@@ -121,16 +123,21 @@ class EmpiricalCovariance(BaseCovariance):
 
     # Preserve unweighted results in existing metadata-routing pipelines.
     # TODO: Remove WARN after an announced transition to explicit weight requests.
-    __metadata_request__fit: ClassVar[dict[str, str]] = {"sample_weight": skm.WARN}
+    __metadata_request__fit: ClassVar[dict[str, str | bool]] = {
+        "sample_weight": skm.WARN,
+        "active_mask": True,
+    }
 
-    __metadata_request__partial_fit: ClassVar[dict[str, str]] = {
-        "sample_weight": skm.WARN
+    __metadata_request__partial_fit: ClassVar[dict[str, str | bool]] = {
+        "sample_weight": skm.WARN,
+        "active_mask": True,
     }
 
     n_samples_seen_: int
     n_observations_: int
     _stream_parameters: tuple[int | None, int, bool]
-    _summary: _EmpiricalSummary
+    _summary: _EmpiricalSummary | None
+    _masked_summary: _MaskedSummary | None
     _window: _RollingWindow | None
     _since_refresh: int
     cholesky_: FloatArray | None
@@ -165,6 +172,8 @@ class EmpiricalCovariance(BaseCovariance):
         X: ArrayLike,
         y: None = None,
         sample_weight: ArrayLike | None = None,
+        *,
+        active_mask: ArrayLike | None = None,
     ) -> EmpiricalCovariance:
         """Fit the empirical covariance estimator.
 
@@ -186,15 +195,27 @@ class EmpiricalCovariance(BaseCovariance):
             `set_fit_request(sample_weight=True)` to use them, or `False` to
             ignore them silently.
 
+        active_mask : array-like of shape (n_observations, n_assets), optional
+            Structural membership, requested by default through metadata routing.
+            False clears the asset's accumulated history. Returning assets warm up
+            again. NaN with True skips that observation without declaring an exit.
+
         Returns
         -------
         self : EmpiricalCovariance
             Fitted estimator.
         """
-        return self._update(X, sample_weight=sample_weight, reset=True)
+        return self._update(
+            X, sample_weight=sample_weight, active_mask=active_mask, reset=True
+        )
 
     def partial_fit(
-        self, X: ArrayLike, y: None = None, sample_weight: ArrayLike | None = None
+        self,
+        X: ArrayLike,
+        y: None = None,
+        sample_weight: ArrayLike | None = None,
+        *,
+        active_mask: ArrayLike | None = None,
     ) -> EmpiricalCovariance:
         """Update covariance with one row or a block of new returns.
 
@@ -211,7 +232,7 @@ class EmpiricalCovariance(BaseCovariance):
         Parameters
         ----------
         X : array-like of shape (n_observations, n_assets)
-            Finite returns. Pass a single observation as a two-dimensional array.
+            Returns, allowing NaN. Pass a single observation as a two-dimensional array.
 
         y : Ignored
             Not used, present for API consistency by convention.
@@ -224,15 +245,27 @@ class EmpiricalCovariance(BaseCovariance):
             Route weights explicitly with ``set_partial_fit_request`` when used
             through a parent estimator.
 
+        active_mask : array-like of shape (n_observations, n_assets), optional
+            Structural membership, requested by default through metadata routing.
+            False clears the asset's accumulated history. Returning assets warm up
+            again. NaN with True skips that observation without declaring an exit.
+
         Returns
         -------
         self : EmpiricalCovariance
             Updated estimator.
         """
-        return self._update(X, sample_weight=sample_weight, reset=False)
+        return self._update(
+            X, sample_weight=sample_weight, active_mask=active_mask, reset=False
+        )
 
     def _update(
-        self, X: ArrayLike, *, sample_weight: ArrayLike | None, reset: bool
+        self,
+        X: ArrayLike,
+        *,
+        sample_weight: ArrayLike | None,
+        active_mask: ArrayLike | None,
+        reset: bool,
     ) -> EmpiricalCovariance:
         """Prepare weighted moments and factors before committing successful updates."""
         first_call = reset or not hasattr(self, "n_samples_seen_")
@@ -248,12 +281,20 @@ class EmpiricalCovariance(BaseCovariance):
                 raise ValueError(
                     "window_size is too small to estimate this covariance."
                 )
-        X = skv.validate_data(self, X, reset=first_call, dtype=float)
+        X = skv.validate_data(
+            self, X, reset=first_call, dtype=float, ensure_all_finite="allow-nan"
+        )
         weights = (
             np.ones(len(X))
             if sample_weight is None
             else _validate_sample_weight(sample_weight, n_observations=len(X))
         )
+        mask = _validate_mask(X=X, mask=active_mask, name="active_mask")
+        previous_masked = None if first_call else self._masked_summary
+        if mask is not None or np.isnan(X).any() or previous_masked is not None:
+            return self._update_masked(
+                X, weights=weights, mask=mask, first_call=first_call
+            )
         previous = None if first_call else self._summary
         window = None if first_call else self._window
         state, modifications, since_refresh, rebuilt = _advance_summary(
@@ -322,6 +363,7 @@ class EmpiricalCovariance(BaseCovariance):
             )
         if window is not None:
             window.append(X, weights)
+        self._masked_summary = None
         self._summary, self._window = state, window
         self._since_refresh = since_refresh
         self._stream_parameters = parameters
@@ -370,3 +412,54 @@ class EmpiricalCovariance(BaseCovariance):
         if factor is not None:
             factor.setflags(write=False)
         self.cholesky_ = factor
+
+    def _update_masked(
+        self,
+        X: np.ndarray,
+        *,
+        weights: np.ndarray,
+        mask: np.ndarray | None,
+        first_call: bool,
+    ) -> EmpiricalCovariance:
+        """Update per-asset/pair statistics with reset-on-exit membership semantics."""
+        n_seen = 0 if first_call else self.n_samples_seen_
+        window = None if first_call else self._window
+        state, retained, since_refresh = _advance_masked(
+            X,
+            weights,
+            active_mask=mask,
+            previous=None if first_call else self._masked_summary,
+            dense=None if first_call else self._summary,
+            window=window,
+            window_size=self.window_size,
+            n_seen=n_seen,
+            since_refresh=0 if first_call else self._since_refresh,
+            covariance=True,
+        )
+        location, covariance = state.outputs(
+            ddof=int(self.ddof), assume_centered=self.assume_centered
+        )
+        if covariance is None:
+            raise RuntimeError("Missing covariance statistics")
+        self._set_covariance(covariance)
+        if first_call:
+            self._factor_updates = self._factor_rebuilds = 0
+            self._factor_updates_since_rebuild = 0
+        self._store_factor(raw_moment=self.covariance_, denominator=1.0)
+        # Pairwise moments no longer admit a single complete-data rank update.
+        self._raw_cholesky = None
+        self.location_ = location
+        self._stream_parameters = (self.window_size, self.ddof, self.assume_centered)
+        if first_call and self.window_size is not None:
+            window = _RollingWindow(self.window_size, X.shape[1])
+        if window is not None:
+            window.append(retained, weights)
+        self._masked_summary, self._summary = state, None
+        self._window, self._since_refresh = window, since_refresh
+        self.n_samples_seen_ = n_seen + len(X)
+        self.n_observations_ = (
+            min(self.n_samples_seen_, self.window_size)
+            if self.window_size is not None
+            else self.n_samples_seen_
+        )
+        return self

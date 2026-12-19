@@ -374,14 +374,17 @@ class TestNaNHandling:
 
         np.testing.assert_array_equal(model.return_distribution_.returns, X_arr[-cap:])
 
-    def test_default_estimator_rejects_nan(self, X):
-        """The default EmpiricalMu still rejects NaN input."""
+    def test_default_estimator_accepts_nan(self, X):
+        """Default empirical moments skip missing data, scenarios retain zero-fill."""
         X_arr = np.asarray(X).copy()
         X_arr[0, 0] = np.nan
 
-        model = EmpiricalPrior()
-        with pytest.raises(ValueError, match="NaN"):
-            model.fit(X_arr)
+        model = EmpiricalPrior().fit(X_arr)
+        np.testing.assert_allclose(
+            model.return_distribution_.mu, np.nanmean(X_arr, axis=0)
+        )
+        assert np.isfinite(model.return_distribution_.covariance).all()
+        assert model.return_distribution_.returns[0, 0] == 0
 
     def test_mean_risk_cvar_end_to_end(self, X):
         """CVaR optimization fits on holiday NaN data with NaN-aware estimators."""

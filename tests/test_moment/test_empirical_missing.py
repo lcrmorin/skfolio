@@ -1,0 +1,131 @@
+"""Independent pairwise references for missing observations and structural exits."""
+
+import warnings
+
+import numpy as np
+import pytest
+from sklearn import config_context
+
+from skfolio.moments import EmpiricalCovariance, EmpiricalMu
+from skfolio.prior import EmpiricalPrior
+
+
+def reference(X, weights, active, window, ddof=1, assume_centered=False):
+    start = max(0, len(X) - window) if window else 0
+    data = X[start:].copy()
+    w = weights[start:]
+    for j in range(X.shape[1]):
+        exits = np.flatnonzero(~active[:, j])
+        last_exit = exits[-1] if len(exits) else -1
+        data[np.arange(start, len(X)) <= last_exit, j] = np.nan
+    mu = np.full(X.shape[1], np.nan)
+    cov = np.full((X.shape[1], X.shape[1]), np.nan)
+    for i in range(X.shape[1]):
+        valid = np.isfinite(data[:, i]) & (w > 0)
+        if valid.any():
+            mu[i] = (
+                0 if assume_centered else np.average(data[valid, i], weights=w[valid])
+            )
+        for j in range(X.shape[1]):
+            valid = np.isfinite(data[:, i]) & np.isfinite(data[:, j]) & (w > 0)
+            if valid.sum() < max(ddof + 1, 1 if assume_centered else 2):
+                continue
+            pair = data[valid][:, [i, j]]
+            weight = w[valid] / np.max(w[valid])
+            centered = (
+                pair
+                if assume_centered
+                else pair - np.average(pair, weights=weight, axis=0)
+            )
+            cov[i, j] = np.sum(weight * centered[:, 0] * centered[:, 1]) / (
+                weight.sum() - ddof * (weight @ weight) / weight.sum()
+            )
+    return mu, cov
+
+
+@pytest.mark.parametrize("window", [None, 17])
+@pytest.mark.parametrize("chunk", [1, 7, 40])
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("centered", [False, True])
+def test_missing_weighted_pairwise_reference(window, chunk, weighted, centered):
+    rng = np.random.default_rng(16)
+    X = rng.normal(size=(100, 4))
+    X[35::5, 1] = np.nan
+    X[38::7, 2] = np.nan
+    weights = rng.uniform(0.3, 2, len(X)) if weighted else np.ones(len(X))
+    active = np.ones(X.shape, dtype=bool)
+    # Start dense, then switch without discarding the initial history.
+    mu = EmpiricalMu(window_size=window).fit(X[:30], sample_weight=weights[:30])
+    cov = EmpiricalCovariance(
+        window_size=window, nearest=False, assume_centered=centered, store_cholesky=True
+    ).fit(X[:30], sample_weight=weights[:30])
+    for start in range(30, len(X), chunk):
+        stop = min(start + chunk, len(X))
+        mu.partial_fit(X[start:stop], sample_weight=weights[start:stop])
+        cov.partial_fit(X[start:stop], sample_weight=weights[start:stop])
+        expected_mu, expected_cov = reference(
+            X[:stop], weights[:stop], active[:stop], window, assume_centered=centered
+        )
+        plain_mu, _ = reference(X[:stop], weights[:stop], active[:stop], window)
+        np.testing.assert_allclose(mu.mu_, plain_mu, atol=1e-12)
+        np.testing.assert_allclose(cov.location_, expected_mu, atol=1e-12)
+        np.testing.assert_allclose(cov.covariance_, expected_cov, atol=1e-12)
+        if cov.cholesky_ is not None:
+            np.testing.assert_allclose(
+                cov.cholesky_ @ cov.cholesky_.T, expected_cov, atol=1e-12
+            )
+
+
+@pytest.mark.parametrize("window", [None, 13])
+@pytest.mark.parametrize("chunk", [1, 9, 60])
+def test_exits_return_and_warmup(window, chunk):
+    rng = np.random.default_rng(8)
+    X = rng.normal(size=(70, 3))
+    active = np.ones(X.shape, dtype=bool)
+    active[:8, 2] = False
+    active[28:36, 1] = False
+    active[50:, 2] = False
+    weights = rng.uniform(0.5, 2.0, len(X))
+    mu = EmpiricalMu(window_size=window)
+    cov = EmpiricalCovariance(window_size=window, nearest=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        for start in range(0, len(X), chunk):
+            stop = min(start + chunk, len(X))
+            mu.partial_fit(
+                X[start:stop],
+                sample_weight=weights[start:stop],
+                active_mask=active[start:stop],
+            )
+            cov.partial_fit(
+                X[start:stop],
+                sample_weight=weights[start:stop],
+                active_mask=active[start:stop],
+            )
+            expected_mu, expected_cov = reference(
+                X[:stop], weights[:stop], active[:stop], window
+            )
+            # Apply the existing finite-active-block contract, independently of moment accumulation.
+            reference_estimator = EmpiricalCovariance(nearest=False)
+            reference_estimator._set_covariance(expected_cov)
+            np.testing.assert_allclose(mu.mu_, expected_mu, atol=1e-12)
+            np.testing.assert_allclose(
+                cov.covariance_, reference_estimator.covariance_, atol=1e-12
+            )
+
+
+def test_missing_prior_routing_and_nonfinite_rejection():
+    X = np.random.default_rng(8).normal(size=(30, 3))
+    mask = np.ones(X.shape, dtype=bool)
+    mask[:10, 2] = False
+    X[15, 1] = np.nan
+    with config_context(enable_metadata_routing=True), warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        model = EmpiricalPrior(max_history=10).fit(X[:20], active_mask=mask[:20])
+        model.partial_fit(X[20:], active_mask=mask[20:])
+    assert np.isfinite(model.return_distribution_.covariance).all()
+    assert np.isfinite(model.return_distribution_.returns).all()
+    before = model.covariance_estimator_.covariance_.copy()
+    with pytest.raises(ValueError):
+        model.covariance_estimator_.partial_fit([[np.inf, 0, 0]])
+    np.testing.assert_array_equal(model.covariance_estimator_.covariance_, before)
