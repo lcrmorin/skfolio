@@ -37,8 +37,10 @@ from skfolio.utils.tools import (
 class EmpiricalCovariance(BaseCovariance):
     r"""Empirical Covariance estimator.
 
-    ``fit`` resets the estimate; ``partial_fit`` updates it with weighted or unweighted,
-    observations in a fixed asset order. NaNs are skipped pairwise; infinities are rejected. Incremental updates maintain
+    ``fit`` resets the estimate; ``partial_fit`` updates it with weighted or
+    unweighted observations. Existing assets keep their order; new named columns
+    require opt-in. NaNs are skipped pairwise; infinities are rejected.
+    Incremental updates maintain
     centered second moments, independently of any positive-definite repair.
 
     Parameters
@@ -103,8 +105,9 @@ class EmpiricalCovariance(BaseCovariance):
     ----------
     covariance_ : ndarray of shape (n_assets, n_assets)
         Estimated covariance matrix. During incremental warmup it contains NaN:
-        at least ``ddof + 1`` observations are needed, and at least two when
-        centering. Batch ``fit`` still requires an estimable covariance.
+        enough positive-weight overlapping observations and a positive weighted
+        denominator are needed, with at least two observations when centering.
+        Missing or inactive assets can remain NaN after batch ``fit`` as well.
 
     cholesky_ : ndarray of shape (n_assets, n_assets) or None
         Read-only lower factor of `covariance_` when `store_cholesky=True` and
@@ -119,13 +122,14 @@ class EmpiricalCovariance(BaseCovariance):
         Total number of observations processed since the last reset.
 
     n_observations_ : int
-        Number of observations currently contributing to the estimate.
+        Number of retained rows, including missing and zero-weight rows.
+        Per-asset and per-pair effective sample sizes can be smaller.
 
     n_features_in_ : int
-        Number of assets seen during `fit`.
+        Current number of assets, including appended names when enabled.
 
     feature_names_in_ : ndarray of shape (`n_features_in_`,)
-        Names of assets seen during `fit`. Defined only when `X`
+        Current asset names. Defined only when `X`
         has assets names that are all strings.
     """
 

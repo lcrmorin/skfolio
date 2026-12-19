@@ -119,10 +119,10 @@ class EmpiricalPrior(BasePrior):
         Fitted `covariance_estimator`.
 
     n_features_in_ : int
-       Number of assets seen during `fit`.
+       Current number of assets, including appended names when enabled.
 
     feature_names_in_ : ndarray of shape (`n_features_in_`,)
-       Names of features seen during `fit`. Defined only when `X`
+       Current asset names. Defined only when `X`
        has feature names that are all strings.
 
     References
@@ -194,8 +194,9 @@ class EmpiricalPrior(BasePrior):
 
         Both `mu_estimator` and `covariance_estimator` must implement
         `partial_fit` for this method to work. The default empirical estimators
-        support finite, unweighted data in a fixed asset universe. To use a
-        rolling estimation window, set `window_size` on both estimators;
+        support weighted observations, NaN returns and active masks. New named
+        columns require `allow_new_assets=True`. To use a rolling estimation
+        window, set `window_size` on both estimators;
         `max_history` only limits the stored return scenarios, not the moments.
 
         Parameters

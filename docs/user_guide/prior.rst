@@ -121,23 +121,108 @@ explicitly when all three should cover the same observations. The moment estimat
 use bounded memory for rolling windows and do not retain raw data in expanding mode;
 the prior still retains scenarios up to ``max_history`` (all history by default).
 
-Incremental empirical estimation currently requires finite, unweighted returns in
-a fixed asset order. Weighted covariance remains available through ``fit``; a
-weighted fit cannot be continued through the unweighted ``partial_fit`` method.
-Missing-data handling and changing universes require suitable estimators such as
-:class:`~skfolio.moments.EWMu` and :class:`~skfolio.moments.EWCovariance`.
+Weights, missing data and membership
+-----------------------------------
 
-Covariance is NaN during incremental startup until there are more observations than
-``ddof`` and at least two observations when centering. Use a sufficiently large
-initial batch before portfolio optimization. Changing ``window_size``, ``ddof`` or
-``assume_centered`` requires a new ``fit``. Constant assets still raise the existing
-nonpositive-variance error after warmup.
+Both empirical estimators accept ``sample_weight`` in ``fit`` and ``partial_fit``.
+Weights are finite, nonnegative observation weights in consistent units across
+calls; incoming blocks are not normalized separately. A zero-weight row still
+advances the rolling window. Weighted covariance uses the denominator
+``sum(w) - ddof * sum(w**2) / sum(w)``. All-zero or insufficient-effective-sample
+windows remain NaN during incremental warmup.
 
-Rolling covariance updates periodically rebuild the centered moments from their
-buffer to control numerical drift. Positive-definite repair remains unchanged and
-can dominate runtime. The reproducible ``benchmarks/benchmark_incremental_empirical.py``
-script compares row/block updates with repeated batch fits, checks numerical agreement,
-and reports timings without imposing hardware-dependent speed thresholds.
+When routing weights through a prior, explicitly request them on both estimators:
+
+.. code-block:: python
+
+    import numpy as np
+    from sklearn import config_context
+
+    with config_context(enable_metadata_routing=True):
+        model = EmpiricalPrior(
+            mu_estimator=EmpiricalMu(window_size=252)
+                .set_fit_request(sample_weight=True)
+                .set_partial_fit_request(sample_weight=True),
+            covariance_estimator=EmpiricalCovariance(window_size=252)
+                .set_fit_request(sample_weight=True)
+                .set_partial_fit_request(sample_weight=True),
+            max_history=252,
+        )
+        model.fit(X.iloc[:252], sample_weight=np.ones(252))
+        model.partial_fit(X.iloc[252:253], sample_weight=np.ones(1))
+
+These weights affect the moments, not the probabilities of the prior's stored
+return scenarios. Scenario-based measures still use the existing prior convention.
+
+NaN returns are skipped per asset for means and per pair for covariance. Infinity
+is rejected. Pairwise estimates may be indefinite or have insufficient overlap;
+the existing nearest-positive-definite repair and finite-active-block filtering
+still apply. No zero returns are inserted into the moment estimates.
+
+An optional boolean ``active_mask`` of shape ``(n_observations, n_assets)`` marks
+structural membership. False clears that asset's accumulated moments, including
+its covariance pairs. Returning assets warm up from new observations. In contrast,
+a NaN with True skips an observation without erasing history. Through a prior,
+explicitly request ``active_mask=True`` for both ``fit`` and ``partial_fit`` on
+both moment estimators, using the same pattern as the weight requests above.
+Mask routing is opt-in because masks refer to asset columns: a nested factor prior
+operates on different columns and must not consume the portfolio's asset mask.
+
+Known slots and new assets
+-------------------------
+
+By default, the schema stays fixed. Use ``active_mask`` to represent entries and
+exits among those known columns. NumPy inputs always follow this positional rule.
+
+Set ``allow_new_assets=True`` on an empirical estimator, or on an
+:class:`EmpiricalPrior` using its default estimators, to accept new **named pandas
+DataFrame columns appended after existing columns**. Names must be unique strings;
+existing names and order cannot change. Retain departing columns and use the mask
+rather than dropping or reassigning them. Explicit sub-estimators must also enable
+``allow_new_assets``. New assets have no fabricated past observations: their means
+and covariance pairs warm up independently, while existing estimates retain their
+history. ``fit`` resets everything and can start with a different schema.
+
+The prior pads its old scenario history with NaN for newly appended columns.
+Once an asset becomes investable, its missing scenarios follow the prior's existing
+zero-fill policy, which warns above a 5% missing share. This can understate risk
+for CVaR and other scenario-based objectives; it does not change the moments.
+Use a suitable ``max_history`` or a factor prior for such applications. Appending
+assets in the moment estimators/prior does not automatically resize an already
+fitted portfolio optimizer, its constraints, or its holdings. Those components
+retain their own schema requirements.
+
+Numerical maintenance and inference
+----------------------------------
+
+Covariance is NaN during startup until enough positive-weight observations and
+pairwise overlap are available. At least two observations are needed when centering,
+and the weighted denominator must be positive. Use sufficient initial history before
+portfolio optimization. Changing ``window_size``, ``ddof`` or ``assume_centered``
+requires a new ``fit``. Constant assets still raise the existing nonpositive-variance
+error after warmup.
+
+Rolling updates periodically rebuild centered moments from their buffer and rebuild
+when a departing weight would leave numerically unstable residual mass. Expanding
+moments do not retain raw historical returns.
+
+``EmpiricalCovariance(store_cholesky=True)`` also maintains a Cholesky factor.
+``score``, ``mahalanobis`` and ``solve(rhs)`` reuse the matching factor, as does a
+non-log-normal empirical prior's return distribution. For example,
+``cov.solve(np.ones(n_assets))`` solves the linear system without constructing an
+inverse. Singular moments, unstable downdates, periodic refreshes and covariance
+repair trigger factor rebuilds. Pairwise/masked updates rebuild the factor because
+their covariance changes are not a single complete-data rank update. An unavailable
+factor is exposed as ``cholesky_=None``; inference keeps its existing regularization
+rules. Raw-moment factors and repaired-covariance factors are kept separate.
+
+Factor maintenance is opt-in: Python rank updates may be slower than a fresh
+factorization for small matrices. Positive-definite checks and constrained
+optimization can dominate runtime. The reproducible scripts in ``benchmarks/``
+compare row/block updates, scoring, linear solves and MeanRisk optimization against
+full recomputation. They verify numerical agreement and report timing rather than
+imposing hardware-dependent speed thresholds. Sherman-Morrison inverse updates are
+included only as an experimental benchmark comparator.
 
 
 Black & Litterman
