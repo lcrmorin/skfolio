@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from skfolio.typing import FloatArray
@@ -15,6 +17,7 @@ class _RollingWindow:
 
     def __init__(self, capacity: int, n_assets: int) -> None:
         self.values = np.empty((capacity, n_assets))
+        self.weights = np.empty(capacity)
         self.count = 0
         self.position = 0
 
@@ -37,25 +40,32 @@ class _RollingWindow:
         indices = (start + np.arange(n_expired)) % capacity
         return self.values[indices]
 
-    def append(self, X: FloatArray) -> None:
+    def append(self, X: FloatArray, sample_weight: FloatArray | None = None) -> None:
         """Copy new observations into the ring, retaining only the latest window.
 
         Parameters
         ----------
         X : ndarray of shape (n_observations, n_assets)
             New observations.
+
+        sample_weight : ndarray or None
+            Raw observation weights; None represents ones.
         """
+        weights = np.ones(len(X)) if sample_weight is None else sample_weight
         capacity = len(self.values)
         if len(X) >= capacity:
             self.values[:] = X[-capacity:]
+            self.weights[:] = weights[-capacity:]
             self.position = 0
             self.count = capacity
             return
         end = min(capacity, self.position + len(X))
         first = end - self.position
         self.values[self.position : end] = X[:first]
+        self.weights[self.position : end] = weights[:first]
         if first < len(X):
             self.values[: len(X) - first] = X[first:]
+            self.weights[: len(X) - first] = weights[first:]
         self.position = (self.position + len(X)) % capacity
         self.count = min(capacity, self.count + len(X))
 
@@ -64,3 +74,174 @@ class _RollingWindow:
         start = (self.position - self.count) % len(self.values)
         indices = (start + np.arange(self.count)) % len(self.values)
         return self.values[indices]
+
+    def weight_array(self) -> FloatArray:
+        """Return observation weights in the same chronological order as array()."""
+        start = (self.position - self.count) % len(self.values)
+        indices = (start + np.arange(self.count)) % len(self.values)
+        return self.weights[indices]
+
+    def expired_weights(self, n_new: int) -> FloatArray:
+        """Return raw weights for the rows displaced by the next block."""
+        capacity = len(self.values)
+        count = max(0, self.count + n_new - capacity)
+        start = (self.position - self.count) % capacity
+        return self.weights[(start + np.arange(count)) % capacity]
+
+
+@dataclass
+class _EmpiricalSummary:
+    """Centered weighted moments in a shared origin and weight scale."""
+
+    origin: FloatArray
+    mean: FloatArray
+    scatter: FloatArray | None
+    mass: float
+    squared_mass: float
+    scale: float
+    n_rows: int
+    n_positive: int
+
+    @classmethod
+    def from_block(
+        cls,
+        X: FloatArray,
+        weights: FloatArray,
+        *,
+        covariance: bool,
+        origin: FloatArray | None = None,
+        scale: float | None = None,
+    ) -> _EmpiricalSummary:
+        """Compute stable moments without normalizing incoming blocks independently."""
+        if origin is None:
+            origin = X[0].copy()
+        if scale is None:
+            scale = float(np.max(weights)) or 1.0
+        w = weights / scale
+        mass = float(w.sum())
+        shifted = X - origin
+        mean = (w @ shifted) / mass if mass > 0 else np.zeros(X.shape[1])
+        scatter = None
+        if covariance:
+            deviations = (shifted - mean) * np.sqrt(w)[:, None]
+            scatter = deviations.T @ deviations
+        return cls(
+            origin,
+            mean,
+            scatter,
+            mass,
+            float(w @ w),
+            scale,
+            len(X),
+            int(np.count_nonzero(weights)),
+        )
+
+    def rescaled(self, scale: float) -> _EmpiricalSummary:
+        """Rescale masses and scatter, keeping all relative observation weights."""
+        ratio = self.scale / scale
+        return _EmpiricalSummary(
+            self.origin,
+            self.mean,
+            None if self.scatter is None else self.scatter * ratio,
+            self.mass * ratio,
+            self.squared_mass * ratio**2,
+            scale,
+            self.n_rows,
+            self.n_positive,
+        )
+
+    def combine(
+        self, other: _EmpiricalSummary, *, subtract: bool = False
+    ) -> _EmpiricalSummary:
+        """Merge or remove a block expressed with the same origin and scale."""
+        sign = -1 if subtract else 1
+        mass = self.mass + sign * other.mass
+        count = self.n_positive + sign * other.n_positive
+        if count == 0 or mass <= 0:
+            mean = np.zeros_like(self.mean)
+            scatter = None if self.scatter is None else np.zeros_like(self.scatter)
+            mass = squared_mass = 0.0
+        else:
+            delta = other.mean - self.mean
+            mean = self.mean + delta * (sign * other.mass / mass)
+            scatter = None
+            if self.scatter is not None and other.scatter is not None:
+                scatter = (
+                    self.scatter
+                    + sign * other.scatter
+                    + sign * np.outer(delta, delta) * (self.mass * other.mass / mass)
+                )
+            squared_mass = max(0.0, self.squared_mass + sign * other.squared_mass)
+        return _EmpiricalSummary(
+            self.origin,
+            mean,
+            scatter,
+            mass,
+            squared_mass,
+            self.scale,
+            self.n_rows + sign * other.n_rows,
+            count,
+        )
+
+
+def _advance_summary(
+    X: FloatArray,
+    weights: FloatArray,
+    *,
+    previous: _EmpiricalSummary | None,
+    window: _RollingWindow | None,
+    window_size: int | None,
+    since_refresh: int,
+    covariance: bool,
+    factors: bool = False,
+    assume_centered: bool = False,
+) -> tuple[_EmpiricalSummary, list[tuple[FloatArray, bool]], int, bool]:
+    """Prepare moments and optional rank updates without mutating retained state."""
+    rebuild = previous is None or (window_size is not None and len(X) >= window_size)
+    refresh = window is not None and since_refresh + len(X) >= len(window.values)
+    expired = None if window is None or rebuild else window.expired(len(X))
+    old_weights = (
+        None if window is None or expired is None else window.expired_weights(len(X))
+    )
+    if previous is not None and old_weights is not None and len(old_weights):
+        removed_mass = float((old_weights / previous.scale).sum())
+        # Avoid catastrophic cancellation when the departing block owns almost all mass.
+        refresh = refresh or previous.mass - removed_mass <= 1e-10 * previous.mass
+    if rebuild or refresh:
+        data, w = X, weights
+        if not rebuild and window is not None:
+            data = np.concatenate((window.array(), X))
+            w = np.concatenate((window.weight_array(), weights))
+        if window_size is not None:
+            data, w = data[-window_size:], w[-window_size:]
+        return _EmpiricalSummary.from_block(data, w, covariance=covariance), [], 0, True
+
+    if previous is None:
+        raise RuntimeError("An incremental update requires existing moments.")
+    scale = max(previous.scale, float(np.max(weights)))
+    state = previous.rescaled(scale)
+    modifications: list[tuple[FloatArray, bool]] = []
+    blocks = []
+    if expired is not None and len(expired) and old_weights is not None:
+        blocks.append((expired, old_weights, True))
+    blocks.append((X, weights, False))
+    for block, raw_weights, subtract in blocks:
+        incoming = _EmpiricalSummary.from_block(
+            block, raw_weights, covariance=covariance, origin=state.origin, scale=scale
+        )
+        result = state.combine(incoming, subtract=subtract)
+        if factors and incoming.mass > 0:
+            if assume_centered:
+                vectors = block * np.sqrt(raw_weights / scale)[:, None]
+            else:
+                vectors = (block - state.origin - incoming.mean) * np.sqrt(
+                    raw_weights / scale
+                )[:, None]
+                if result.mass > 0:
+                    delta = (incoming.mean - state.mean) * np.sqrt(
+                        state.mass * incoming.mass / result.mass
+                    )
+                    modifications.append((delta, subtract))
+            modifications.extend((row, subtract) for row in vectors if np.any(row))
+        state = result
+    return state, modifications, since_refresh + len(X), False

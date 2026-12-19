@@ -17,21 +17,23 @@ import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
 from skfolio.moments._cholesky import _cholesky_modify, _try_cholesky
-from skfolio.moments._empirical import _RollingWindow
+from skfolio.moments._empirical import (
+    _EmpiricalSummary,
+    _RollingWindow,
+    _advance_summary,
+)
 from skfolio.moments.covariance._base import BaseCovariance
 from skfolio.typing import ArrayLike, FloatArray
 from skfolio.utils.tools import (
-    _normalize_sample_weight,
     _validate_positive_integer,
     _validate_sample_weight,
-    apply_window_size,
 )
 
 
 class EmpiricalCovariance(BaseCovariance):
     r"""Empirical Covariance estimator.
 
-    ``fit`` resets the estimate; ``partial_fit`` updates it with unweighted,
+    ``fit`` resets the estimate; ``partial_fit`` updates it with weighted or unweighted,
     finite observations in a fixed asset order. Incremental updates maintain
     centered second moments, independently of any positive-definite repair.
 
@@ -121,13 +123,14 @@ class EmpiricalCovariance(BaseCovariance):
     # TODO: Remove WARN after an announced transition to explicit weight requests.
     __metadata_request__fit: ClassVar[dict[str, str]] = {"sample_weight": skm.WARN}
 
+    __metadata_request__partial_fit: ClassVar[dict[str, str]] = {
+        "sample_weight": skm.WARN
+    }
+
     n_samples_seen_: int
     n_observations_: int
     _stream_parameters: tuple[int | None, int, bool]
-    _weighted_fit: bool
-    _origin: FloatArray
-    _mean: FloatArray
-    _scatter: FloatArray
+    _summary: _EmpiricalSummary
     _window: _RollingWindow | None
     _since_refresh: int
     cholesky_: FloatArray | None
@@ -188,85 +191,12 @@ class EmpiricalCovariance(BaseCovariance):
         self : EmpiricalCovariance
             Fitted estimator.
         """
-        X = skv.validate_data(self, X, dtype=float)
-        if self.window_size is not None:
-            _validate_positive_integer(self.window_size, "window_size")
-        n_observations_full = X.shape[0]
-        X = apply_window_size(X, window_size=self.window_size)
+        return self._update(X, sample_weight=sample_weight, reset=True)
 
-        n_observations, _ = X.shape
-
-        if not isinstance(self.ddof, numbers.Integral) or self.ddof < 0:
-            raise ValueError(f"ddof must be a non-negative integer, got {self.ddof}")
-        if self.ddof >= n_observations:
-            raise ValueError(
-                "ddof must be strictly less than the number of observations, "
-                f"got ddof={self.ddof} and n_observations={n_observations}"
-            )
-
-        if sample_weight is not None:
-            sample_weight = _validate_sample_weight(
-                sample_weight, n_observations=n_observations_full
-            )
-            sample_weight = apply_window_size(
-                sample_weight, window_size=self.window_size
-            )
-            if not sample_weight.any():
-                raise ValueError(
-                    "sample_weight must contain at least one positive weight."
-                )
-            weights = _normalize_sample_weight(sample_weight)
-            sum_squared_weights = float(weights @ weights)
-            correction = 1.0 - int(self.ddof) * sum_squared_weights
-            # Rounding can leave a correction of a few eps where it is exactly zero.
-            if correction <= n_observations * np.finfo(float).eps:
-                raise ValueError(
-                    "sample_weight gives too few effective observations for "
-                    f"ddof={self.ddof}: the effective number of observations "
-                    f"1 / sum(w**2) = {1.0 / sum_squared_weights:.6g} must be "
-                    "strictly greater than ddof."
-                )
-            if self.assume_centered:
-                self.location_ = np.zeros(X.shape[1])
-                deviations = X
-            else:
-                self.location_ = weights @ X
-                deviations = X - self.location_
-            # Square-root weighting lets NumPy use a symmetric matrix product.
-            scaled = deviations * np.sqrt(weights)[:, np.newaxis]
-            covariance = scaled.T @ scaled / correction
-        else:
-            origin = X[0].copy()
-            mean, scatter = _centered_moments(X - origin)
-            self.location_ = (
-                np.zeros(X.shape[1]) if self.assume_centered else origin + mean
-            )
-            covariance = (X.T @ X if self.assume_centered else scatter.copy()) / (
-                n_observations - self.ddof
-            )
-
-        self._set_covariance(covariance)
-        self._weighted_fit = sample_weight is not None
-        self._stream_parameters = (self.window_size, self.ddof, self.assume_centered)
-        self.n_samples_seen_ = n_observations_full
-        self.n_observations_ = n_observations
-        self._since_refresh = 0
-        self._window = None
-        if sample_weight is None:
-            self._origin, self._mean, self._scatter = origin, mean, scatter
-            if self.window_size is not None:
-                self._window = _RollingWindow(self.window_size, X.shape[1])
-                self._window.append(X)
-        raw_moment = covariance * (n_observations - self.ddof)
-        self._factor_updates = self._factor_rebuilds = 0
-        self._factor_updates_since_rebuild = 0
-        self._store_factor(
-            raw_moment=raw_moment, denominator=n_observations - self.ddof
-        )
-        return self
-
-    def partial_fit(self, X: ArrayLike, y: None = None) -> EmpiricalCovariance:
-        """Update covariance with one row or a block of new, unweighted returns.
+    def partial_fit(
+        self, X: ArrayLike, y: None = None, sample_weight: ArrayLike | None = None
+    ) -> EmpiricalCovariance:
+        """Update covariance with one row or a block of new returns.
 
         Rows must arrive in chronological order. A fixed window retains the most
         recent observations across calls. Expanding updates store only moments;
@@ -274,8 +204,8 @@ class EmpiricalCovariance(BaseCovariance):
         is NaN during startup until enough observations are available. A window
         too short to ever leave warmup is rejected.
 
-        Weighted batch fits cannot be continued with this unweighted method;
-        call ``fit`` without weights to reset first. An update that fails input
+        Weights retain their relative scale across calls; incoming blocks are
+        not normalized independently. An update that fails input
         validation or covariance validation does not consume any observations.
 
         Parameters
@@ -286,152 +216,122 @@ class EmpiricalCovariance(BaseCovariance):
         y : Ignored
             Not used, present for API consistency by convention.
 
+        sample_weight : array-like of shape (n_observations,), optional
+            Finite nonnegative weights on the same scale as preceding calls.
+            None means one per observation. Zero-weight rows still advance a
+            rolling window. All-zero or insufficient-effective-sample windows
+            produce NaN until enough positive-weight observations are available.
+            Route weights explicitly with ``set_partial_fit_request`` when used
+            through a parent estimator.
+
         Returns
         -------
         self : EmpiricalCovariance
             Updated estimator.
         """
-        first_call = not hasattr(self, "n_samples_seen_")
+        return self._update(X, sample_weight=sample_weight, reset=False)
+
+    def _update(
+        self, X: ArrayLike, *, sample_weight: ArrayLike | None, reset: bool
+    ) -> EmpiricalCovariance:
+        """Prepare weighted moments and factors before committing successful updates."""
+        first_call = reset or not hasattr(self, "n_samples_seen_")
         parameters = (self.window_size, self.ddof, self.assume_centered)
-        if not first_call:
-            if self._weighted_fit:
-                raise ValueError("Call fit without sample_weight before partial_fit.")
-            if parameters != self._stream_parameters:
-                raise ValueError(
-                    "Changing moment parameters requires fit to reset state."
-                )
+        if not first_call and parameters != self._stream_parameters:
+            raise ValueError("Changing moment parameters requires fit to reset state.")
         if not isinstance(self.ddof, numbers.Integral) or self.ddof < 0:
             raise ValueError(f"ddof must be a non-negative integer, got {self.ddof}")
         minimum = max(self.ddof + 1, 1 if self.assume_centered else 2)
         if self.window_size is not None:
             _validate_positive_integer(self.window_size, "window_size")
-            if self.window_size < minimum:
+            if not reset and self.window_size < minimum:
                 raise ValueError(
                     "window_size is too small to estimate this covariance."
                 )
         X = skv.validate_data(self, X, reset=first_call, dtype=float)
-        n_new, n_assets = X.shape
-        window = None if first_call else self._window
-        since_refresh = 0 if first_call else self._since_refresh
-        modifications = []
-        candidate_factor = None if first_call else self._raw_cholesky
-        rebuild = first_call or (
-            self.window_size is not None and n_new >= self.window_size
+        weights = (
+            np.ones(len(X))
+            if sample_weight is None
+            else _validate_sample_weight(sample_weight, n_observations=len(X))
         )
-        # Periodically recompute from retained rows to bound downdate roundoff.
-        # This costs one batch calculation per window, rather than per update.
-        refresh = window is not None and since_refresh + n_new >= len(window.values)
-        if rebuild or refresh:
-            retained = X
-            if not rebuild and window is not None:
-                retained = np.concatenate((window.array(), X))
-            retained = apply_window_size(retained, window_size=self.window_size)
-            origin = retained[0].copy()
-            mean, scatter = _centered_moments(retained - origin)
-            count = len(retained)
-            since_refresh = 0
-        else:
-            origin = self._origin
-            mean, scatter = self._mean, self._scatter
-            count = self.n_observations_
-            if window is not None:
-                expired = window.expired(n_new)
-                if len(expired):
-                    removed_mean, removed_scatter = _centered_moments(expired - origin)
-                    remaining = count - len(expired)
-                    if self.store_cholesky:
-                        if self.assume_centered:
-                            modifications.extend((row, True) for row in expired)
-                        else:
-                            deviations = expired - origin - removed_mean
-                            modifications.extend((row, True) for row in deviations)
-                            modifications.append(
-                                (
-                                    (removed_mean - mean)
-                                    * np.sqrt(count * len(expired) / remaining),
-                                    True,
-                                )
-                            )
-                    delta = removed_mean - mean
-                    scatter = (
-                        scatter
-                        - removed_scatter
-                        - np.outer(delta, delta) * (count * len(expired) / remaining)
-                    )
-                    mean = mean - delta * (len(expired) / remaining)
-                    count = remaining
-            incoming_mean, incoming_scatter = _centered_moments(X - origin)
-            delta = incoming_mean - mean
-            if self.store_cholesky:
-                if self.assume_centered:
-                    modifications.extend((row, False) for row in X)
-                else:
-                    modifications.extend(
-                        (row, False) for row in X - origin - incoming_mean
-                    )
-                    modifications.append(
-                        (delta * np.sqrt(count * n_new / (count + n_new)), False)
-                    )
-            scatter = (
-                scatter
-                + incoming_scatter
-                + np.outer(delta, delta) * (count * n_new / (count + n_new))
-            )
-            mean = mean + delta * (n_new / (count + n_new))
-            count += n_new
-            since_refresh += n_new
-
-        location = origin + mean
-        if count < minimum:
-            covariance = np.full((n_assets, n_assets), np.nan)
-        else:
-            covariance = scatter.copy()
-            if self.assume_centered:
-                covariance += count * np.outer(location, location)
-            covariance /= count - self.ddof
-        # The raw factor is independent of positive-definite output repair.
-        raw_moment = scatter.copy()
+        previous = None if first_call else self._summary
+        window = None if first_call else self._window
+        state, modifications, since_refresh, rebuilt = _advance_summary(
+            X,
+            weights,
+            previous=previous,
+            window=window,
+            window_size=self.window_size,
+            since_refresh=0 if first_call else self._since_refresh,
+            covariance=True,
+            factors=self.store_cholesky,
+            assume_centered=self.assume_centered,
+        )
+        denominator = (
+            state.mass - int(self.ddof) * state.squared_mass / state.mass
+            if state.mass > 0
+            else 0.0
+        )
+        estimable = denominator > state.n_rows * np.finfo(float).eps * state.mass
+        estimable = estimable and state.n_positive >= (1 if self.assume_centered else 2)
+        if reset:
+            if self.ddof >= state.n_rows:
+                raise ValueError(
+                    "ddof must be strictly less than the number of observations"
+                )
+            if state.mass <= 0:
+                raise ValueError(
+                    "sample_weight must contain at least one positive weight."
+                )
+            if sample_weight is not None and not estimable:
+                raise ValueError(
+                    "sample_weight gives too few effective observations for ddof."
+                )
+        location = state.origin + state.mean
+        if state.scatter is None:
+            raise RuntimeError("Covariance estimation requires second moments.")
+        raw_moment = state.scatter.copy()
         if self.assume_centered:
-            raw_moment += count * np.outer(location, location)
+            raw_moment += state.mass * np.outer(location, location)
+        if estimable or (reset and sample_weight is None and denominator > 0):
+            covariance = raw_moment / denominator
+        else:
+            covariance = np.full((X.shape[1], X.shape[1]), np.nan)
+        candidate = None
         if (
             self.store_cholesky
-            and candidate_factor is not None
-            and not (rebuild or refresh)
+            and not rebuilt
+            and previous is not None
+            and self._raw_cholesky is not None
         ):
+            candidate = self._raw_cholesky * np.sqrt(previous.scale / state.scale)
             try:
                 for vector, subtract in modifications:
-                    candidate_factor = _cholesky_modify(
-                        candidate_factor, vector, subtract=subtract
-                    )
+                    candidate = _cholesky_modify(candidate, vector, subtract=subtract)
             except np.linalg.LinAlgError:
-                candidate_factor = None
-        else:
-            candidate_factor = None
-        # Validate/repair a copy; repairs must never become the next raw moment.
+                candidate = None
         self._set_covariance(covariance)
         if first_call:
-            window = (
-                None
-                if self.window_size is None
-                else _RollingWindow(self.window_size, n_assets)
-            )
             self.n_samples_seen_ = 0
             self._factor_updates = self._factor_rebuilds = 0
             self._factor_updates_since_rebuild = 0
+            window = (
+                None
+                if self.window_size is None
+                else _RollingWindow(self.window_size, X.shape[1])
+            )
         if window is not None:
-            window.append(X)
-        self._origin, self._mean, self._scatter = origin, mean, scatter
-        self._window = window
+            window.append(X, weights)
+        self._summary, self._window = state, window
         self._since_refresh = since_refresh
         self._stream_parameters = parameters
-        self._weighted_fit = False
-        self.n_samples_seen_ += n_new
-        self.n_observations_ = count
-        self.location_ = np.zeros(n_assets) if self.assume_centered else location
+        self.n_samples_seen_ += len(X)
+        self.n_observations_ = state.n_rows
+        self.location_ = np.zeros(X.shape[1]) if self.assume_centered else location
+        if state.mass <= 0:
+            self.location_[:] = np.nan
         self._store_factor(
-            raw_moment=raw_moment,
-            denominator=count - self.ddof,
-            candidate=candidate_factor,
+            raw_moment=raw_moment, denominator=denominator, candidate=candidate
         )
         return self
 
@@ -470,10 +370,3 @@ class EmpiricalCovariance(BaseCovariance):
         if factor is not None:
             factor.setflags(write=False)
         self.cholesky_ = factor
-
-
-def _centered_moments(X: FloatArray) -> tuple[FloatArray, FloatArray]:
-    """Return a block's mean and unnormalized centered second moment."""
-    mean = X.mean(axis=0)
-    deviations = X - mean
-    return mean, deviations.T @ deviations

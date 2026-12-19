@@ -112,8 +112,11 @@ def test_feature_order_and_weighted_fit():
     with pytest.raises(ValueError, match="order"):
         model.partial_fit(X.iloc[5:][["b", "a"]])
     model.fit(X, sample_weight=np.arange(1, 11))
-    with pytest.raises(ValueError, match="without sample_weight"):
-        model.partial_fit(X)
+    model.partial_fit(X)
+    expected = EmpiricalCovariance().fit(
+        np.concatenate([X, X]), sample_weight=np.r_[np.arange(1, 11), np.ones(10)]
+    )
+    np.testing.assert_allclose(model.covariance_, expected.covariance_, atol=1e-14)
     model.fit(X).partial_fit(X)
     assert model.n_samples_seen_ == 20
 

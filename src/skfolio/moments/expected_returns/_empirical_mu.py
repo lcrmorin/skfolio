@@ -9,12 +9,20 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
+import numpy as np
+import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
-from skfolio.moments._empirical import _RollingWindow
+from skfolio.moments._empirical import (
+    _EmpiricalSummary,
+    _RollingWindow,
+    _advance_summary,
+)
 from skfolio.moments.expected_returns._base import BaseMu
-from skfolio.typing import ArrayLike, FloatArray
-from skfolio.utils.tools import _validate_positive_integer, apply_window_size
+from skfolio.typing import ArrayLike
+from skfolio.utils.tools import _validate_positive_integer, _validate_sample_weight
 
 
 class EmpiricalMu(BaseMu):
@@ -51,17 +59,23 @@ class EmpiricalMu(BaseMu):
         has assets names that are all strings.
     """
 
+    __metadata_request__fit: ClassVar[dict[str, str]] = {"sample_weight": skm.WARN}
+    __metadata_request__partial_fit: ClassVar[dict[str, str]] = {
+        "sample_weight": skm.WARN
+    }
     n_samples_seen_: int
     n_observations_: int
-    _mean: FloatArray
-    _origin: FloatArray
+    _summary: _EmpiricalSummary
     _window_size: int | None
     _window: _RollingWindow | None
+    _since_refresh: int
 
     def __init__(self, window_size: int | None = None) -> None:
         self.window_size = window_size
 
-    def fit(self, X: ArrayLike, y: None = None) -> EmpiricalMu:
+    def fit(
+        self, X: ArrayLike, y: None = None, sample_weight: ArrayLike | None = None
+    ) -> EmpiricalMu:
         """Fit the Mu Empirical estimator model.
 
         Parameters
@@ -72,16 +86,23 @@ class EmpiricalMu(BaseMu):
         y : Ignored
             Not used, present for API consistency by convention.
 
+        sample_weight : array-like of shape (n_observations,), optional
+            Finite nonnegative observation weights; None means one per row.
+            Streaming calls must use a consistent weight scale across blocks.
+            Weights are not normalized separately within each incoming block.
+            Configure ``set_fit_request(sample_weight=True)`` or the corresponding
+            partial-fit request to route weights through a parent estimator.
+
         Returns
         -------
         self : EmpiricalMu
             Fitted estimator.
         """
-        if hasattr(self, "n_samples_seen_"):
-            del self.n_samples_seen_
-        return self.partial_fit(X, y)
+        return self._update(X, sample_weight=sample_weight, reset=True)
 
-    def partial_fit(self, X: ArrayLike, y: None = None) -> EmpiricalMu:
+    def partial_fit(
+        self, X: ArrayLike, y: None = None, sample_weight: ArrayLike | None = None
+    ) -> EmpiricalMu:
         """Update the historical mean with a row or a block of new observations.
 
         Parameters
@@ -93,12 +114,25 @@ class EmpiricalMu(BaseMu):
         y : Ignored
             Not used, present for API consistency by convention.
 
+        sample_weight : array-like of shape (n_observations,), optional
+            Finite nonnegative observation weights; None means one per row.
+            Streaming calls must use a consistent weight scale across blocks.
+            Weights are not normalized separately within each incoming block.
+            Configure ``set_fit_request(sample_weight=True)`` or the corresponding
+            partial-fit request to route weights through a parent estimator.
+
         Returns
         -------
         self : EmpiricalMu
             Updated estimator.
         """
-        first_call = not hasattr(self, "n_samples_seen_")
+        return self._update(X, sample_weight=sample_weight, reset=False)
+
+    def _update(
+        self, X: ArrayLike, *, sample_weight: ArrayLike | None, reset: bool
+    ) -> EmpiricalMu:
+        """Prepare then commit an expanding or rolling weighted mean update."""
+        first_call = reset or not hasattr(self, "n_samples_seen_")
         if not first_call and self.window_size != self._window_size:
             raise ValueError(
                 "Changing window_size requires calling fit to reset state."
@@ -106,38 +140,39 @@ class EmpiricalMu(BaseMu):
         X = skv.validate_data(self, X, reset=first_call, dtype=float)
         if self.window_size is not None:
             _validate_positive_integer(self.window_size, "window_size")
-        retained = apply_window_size(X, window_size=self.window_size)
+        weights = (
+            np.ones(len(X))
+            if sample_weight is None
+            else _validate_sample_weight(sample_weight, n_observations=len(X))
+        )
+        previous = None if first_call else self._summary
+        window = None if first_call else self._window
+        state, _, since_refresh, _ = _advance_summary(
+            X,
+            weights,
+            previous=previous,
+            window=window,
+            window_size=self.window_size,
+            since_refresh=0 if first_call else self._since_refresh,
+            covariance=False,
+        )
+        if reset and state.mass <= 0:
+            raise ValueError("sample_weight must contain at least one positive weight.")
         if first_call:
-            self._window_size = self.window_size
-            self._window = (
+            self.n_samples_seen_ = 0
+            window = (
                 None
                 if self.window_size is None
                 else _RollingWindow(self.window_size, X.shape[1])
             )
-            self.n_samples_seen_ = 0
-            self.n_observations_ = 0
-
-        if first_call or (self.window_size is not None and len(X) >= self.window_size):
-            # Shift before averaging to avoid losing small variations on large levels.
-            self._origin = retained[0].copy()
-            self._mean = (retained - self._origin).mean(axis=0)
-            self.n_observations_ = len(retained)
-        else:
-            count = self.n_observations_
-            mean = self._mean
-            if self._window is not None:
-                expired = self._window.expired(len(X))
-                if len(expired):
-                    remaining = count - len(expired)
-                    removed_mean = (expired - self._origin).mean(axis=0)
-                    mean = mean + (mean - removed_mean) * (len(expired) / remaining)
-                    count = remaining
-            incoming_mean = (X - self._origin).mean(axis=0)
-            self._mean = mean + (incoming_mean - mean) * (len(X) / (count + len(X)))
-            self.n_observations_ = count + len(X)
-
-        if self._window is not None:
-            self._window.append(X)
+        if window is not None:
+            window.append(X, weights)
+        self._summary, self._window = state, window
+        self._window_size = self.window_size
+        self._since_refresh = since_refresh
         self.n_samples_seen_ += len(X)
-        self.mu_ = self._origin + self._mean
+        self.n_observations_ = state.n_rows
+        self.mu_ = (
+            state.origin + state.mean if state.mass > 0 else np.full(X.shape[1], np.nan)
+        )
         return self
