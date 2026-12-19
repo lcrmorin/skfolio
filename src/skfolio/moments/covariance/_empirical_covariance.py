@@ -9,12 +9,12 @@
 
 from __future__ import annotations
 
+import copy
 import numbers
 from typing import ClassVar
 
 import numpy as np
 import sklearn.utils.metadata_routing as skm
-import sklearn.utils.validation as skv
 
 from skfolio.moments._cholesky import _cholesky_modify, _try_cholesky
 from skfolio.moments._empirical import (
@@ -23,6 +23,7 @@ from skfolio.moments._empirical import (
     _advance_summary,
 )
 from skfolio.moments._empirical_missing import _MaskedSummary, _advance_masked
+from skfolio.moments._empirical_validation import _validate_empirical_data
 from skfolio.moments.covariance._base import BaseCovariance
 from skfolio.typing import ArrayLike, FloatArray
 from skfolio.utils.tools import (
@@ -91,6 +92,12 @@ class EmpiricalCovariance(BaseCovariance):
         modifications can cost more than a batch factorization for small matrices.
         Singular moments, unstable downdates and covariance repair use rebuilds.
 
+    allow_new_assets : bool, default=False
+        Allow new uniquely named DataFrame columns to be appended during updates.
+        Existing columns must remain present in their original order. New assets
+        have no historical observations and warm up independently. Arrays keep a
+        fixed schema; use `active_mask` for entries/exits within known columns.
+
     Attributes
     ----------
     covariance_ : ndarray of shape (n_assets, n_assets)
@@ -156,6 +163,7 @@ class EmpiricalCovariance(BaseCovariance):
         higham: bool = False,
         higham_max_iteration: int = 100,
         store_cholesky: bool = False,
+        allow_new_assets: bool = False,
     ) -> None:
         super().__init__(
             assume_centered=assume_centered,
@@ -166,6 +174,7 @@ class EmpiricalCovariance(BaseCovariance):
         self.window_size = window_size
         self.ddof = ddof
         self.store_cholesky = store_cholesky
+        self.allow_new_assets = allow_new_assets
 
     def fit(
         self,
@@ -267,6 +276,22 @@ class EmpiricalCovariance(BaseCovariance):
         active_mask: ArrayLike | None,
         reset: bool,
     ) -> EmpiricalCovariance:
+        """Validate on staged state so invalid schema changes leave the model intact."""
+        staged = copy.copy(self)
+        staged._update_state(
+            X, sample_weight=sample_weight, active_mask=active_mask, reset=reset
+        )
+        self.__dict__ = staged.__dict__
+        return self
+
+    def _update_state(
+        self,
+        X: ArrayLike,
+        *,
+        sample_weight: ArrayLike | None,
+        active_mask: ArrayLike | None,
+        reset: bool,
+    ) -> EmpiricalCovariance:
         """Prepare weighted moments and factors before committing successful updates."""
         first_call = reset or not hasattr(self, "n_samples_seen_")
         parameters = (self.window_size, self.ddof, self.assume_centered)
@@ -281,8 +306,8 @@ class EmpiricalCovariance(BaseCovariance):
                 raise ValueError(
                     "window_size is too small to estimate this covariance."
                 )
-        X = skv.validate_data(
-            self, X, reset=first_call, dtype=float, ensure_all_finite="allow-nan"
+        X, expanded = _validate_empirical_data(
+            self, X, first_call=first_call, allow_new_assets=self.allow_new_assets
         )
         weights = (
             np.ones(len(X))
@@ -291,7 +316,12 @@ class EmpiricalCovariance(BaseCovariance):
         )
         mask = _validate_mask(X=X, mask=active_mask, name="active_mask")
         previous_masked = None if first_call else self._masked_summary
-        if mask is not None or np.isnan(X).any() or previous_masked is not None:
+        if (
+            expanded
+            or mask is not None
+            or np.isnan(X).any()
+            or previous_masked is not None
+        ):
             return self._update_masked(
                 X, weights=weights, mask=mask, first_call=first_call
             )
@@ -424,12 +454,27 @@ class EmpiricalCovariance(BaseCovariance):
         """Update per-asset/pair statistics with reset-on-exit membership semantics."""
         n_seen = 0 if first_call else self.n_samples_seen_
         window = None if first_call else self._window
+        previous = None if first_call else self._masked_summary
+        dense = None if first_call else self._summary
+        old_width = (
+            len(previous.origin)
+            if previous is not None
+            else (len(dense.origin) if dense is not None else X.shape[1])
+        )
+        if X.shape[1] > old_width:
+            if previous is None and dense is not None:
+                previous = _MaskedSummary.from_dense(dense)
+            if previous is not None:
+                previous = previous.expanded(X.shape[1])
+            dense = None
+            if window is not None:
+                window = window.expanded(X.shape[1])
         state, retained, since_refresh = _advance_masked(
             X,
             weights,
             active_mask=mask,
-            previous=None if first_call else self._masked_summary,
-            dense=None if first_call else self._summary,
+            previous=previous,
+            dense=dense,
             window=window,
             window_size=self.window_size,
             n_seen=n_seen,

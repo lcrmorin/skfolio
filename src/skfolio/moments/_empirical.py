@@ -75,6 +75,16 @@ class _RollingWindow:
         indices = (start + np.arange(self.count)) % len(self.values)
         return self.values[indices]
 
+    def expanded(self, n_assets: int) -> _RollingWindow:
+        """Copy retained history into a wider schema, marking new assets missing."""
+        result = _RollingWindow(len(self.values), n_assets)
+        values = self.array()
+        values = np.pad(
+            values, ((0, 0), (0, n_assets - values.shape[1])), constant_values=np.nan
+        )
+        result.append(values, self.weight_array())
+        return result
+
     def weight_array(self) -> FloatArray:
         """Return observation weights in the same chronological order as array()."""
         start = (self.position - self.count) % len(self.values)

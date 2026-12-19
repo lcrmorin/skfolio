@@ -9,11 +9,11 @@
 
 from __future__ import annotations
 
+import copy
 from typing import ClassVar
 
 import numpy as np
 import sklearn.utils.metadata_routing as skm
-import sklearn.utils.validation as skv
 
 from skfolio.moments._empirical import (
     _EmpiricalSummary,
@@ -21,6 +21,7 @@ from skfolio.moments._empirical import (
     _advance_summary,
 )
 from skfolio.moments._empirical_missing import _MaskedSummary, _advance_masked
+from skfolio.moments._empirical_validation import _validate_empirical_data
 from skfolio.moments.expected_returns._base import BaseMu
 from skfolio.typing import ArrayLike
 from skfolio.utils.tools import (
@@ -44,6 +45,12 @@ class EmpiricalMu(BaseMu):
         The default (`None`) is to use all observations seen since the last reset.
         With ``partial_fit``, old observations leave the window as new ones arrive.
         Changing this parameter requires a new call to ``fit``.
+
+    allow_new_assets : bool, default=False
+        Allow new uniquely named DataFrame columns to be appended during updates.
+        Existing columns must remain present in their original order. New assets
+        have no historical observations and warm up independently. Arrays keep a
+        fixed schema; use `active_mask` for entries/exits within known columns.
 
     Attributes
     ----------
@@ -80,8 +87,11 @@ class EmpiricalMu(BaseMu):
     _window: _RollingWindow | None
     _since_refresh: int
 
-    def __init__(self, window_size: int | None = None) -> None:
+    def __init__(
+        self, window_size: int | None = None, allow_new_assets: bool = False
+    ) -> None:
         self.window_size = window_size
+        self.allow_new_assets = allow_new_assets
 
     def fit(
         self,
@@ -170,14 +180,30 @@ class EmpiricalMu(BaseMu):
         active_mask: ArrayLike | None,
         reset: bool,
     ) -> EmpiricalMu:
+        """Validate on staged state so invalid schema changes leave the model intact."""
+        staged = copy.copy(self)
+        staged._update_state(
+            X, sample_weight=sample_weight, active_mask=active_mask, reset=reset
+        )
+        self.__dict__ = staged.__dict__
+        return self
+
+    def _update_state(
+        self,
+        X: ArrayLike,
+        *,
+        sample_weight: ArrayLike | None,
+        active_mask: ArrayLike | None,
+        reset: bool,
+    ) -> EmpiricalMu:
         """Prepare then commit an expanding or rolling weighted mean update."""
         first_call = reset or not hasattr(self, "n_samples_seen_")
         if not first_call and self.window_size != self._window_size:
             raise ValueError(
                 "Changing window_size requires calling fit to reset state."
             )
-        X = skv.validate_data(
-            self, X, reset=first_call, dtype=float, ensure_all_finite="allow-nan"
+        X, expanded = _validate_empirical_data(
+            self, X, first_call=first_call, allow_new_assets=self.allow_new_assets
         )
         if self.window_size is not None:
             _validate_positive_integer(self.window_size, "window_size")
@@ -188,7 +214,12 @@ class EmpiricalMu(BaseMu):
         )
         mask = _validate_mask(X=X, mask=active_mask, name="active_mask")
         previous_masked = None if first_call else self._masked_summary
-        if mask is not None or np.isnan(X).any() or previous_masked is not None:
+        if (
+            expanded
+            or mask is not None
+            or np.isnan(X).any()
+            or previous_masked is not None
+        ):
             return self._update_masked(
                 X, weights=weights, mask=mask, first_call=first_call
             )
@@ -236,12 +267,27 @@ class EmpiricalMu(BaseMu):
         """Update per-asset/pair statistics with reset-on-exit membership semantics."""
         n_seen = 0 if first_call else self.n_samples_seen_
         window = None if first_call else self._window
+        previous = None if first_call else self._masked_summary
+        dense = None if first_call else self._summary
+        old_width = (
+            len(previous.origin)
+            if previous is not None
+            else (len(dense.origin) if dense is not None else X.shape[1])
+        )
+        if X.shape[1] > old_width:
+            if previous is None and dense is not None:
+                previous = _MaskedSummary.from_dense(dense)
+            if previous is not None:
+                previous = previous.expanded(X.shape[1])
+            dense = None
+            if window is not None:
+                window = window.expanded(X.shape[1])
         state, retained, since_refresh = _advance_masked(
             X,
             weights,
             active_mask=mask,
-            previous=None if first_call else self._masked_summary,
-            dense=None if first_call else self._summary,
+            previous=previous,
+            dense=dense,
             window=window,
             window_size=self.window_size,
             n_seen=n_seen,

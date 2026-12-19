@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import numbers
 import warnings
 from typing import Any
@@ -16,6 +17,7 @@ import sklearn.utils.validation as skv
 
 import skfolio.typing as skt
 from skfolio.moments import BaseCovariance, BaseMu, EmpiricalCovariance, EmpiricalMu
+from skfolio.moments._empirical_validation import _validate_empirical_data
 from skfolio.prior._base import BasePrior
 from skfolio.prior._model import ReturnDistribution
 from skfolio.typing import ArrayLike, BoolArray, StrArray
@@ -96,6 +98,14 @@ class EmpiricalPrior(BasePrior):
         * If an integer, only the last `max_history` observations are kept
           (rolling window).
 
+    allow_new_assets : bool, default=False
+        Accept appended, uniquely named DataFrame asset columns. The default
+        empirical moment estimators inherit this option. Explicit estimators must
+        also enable it. Previously stored scenarios are padded with NaN, and new
+        assets warm up from newly supplied observations. Existing columns retain
+        their order; use active masks to represent exits. Optimizers may impose
+        their own fixed-schema restrictions even when the prior can expand.
+
     Attributes
     ----------
     return_distribution_ : ReturnDistribution
@@ -134,12 +144,14 @@ class EmpiricalPrior(BasePrior):
         is_log_normal: bool = False,
         investment_horizon: float | None = None,
         max_history: int | None = None,
+        allow_new_assets: bool = False,
     ) -> None:
         self.mu_estimator = mu_estimator
         self.covariance_estimator = covariance_estimator
         self.is_log_normal = is_log_normal
         self.investment_horizon = investment_horizon
         self.max_history = max_history
+        self.allow_new_assets = allow_new_assets
 
     def fit(
         self, X: ArrayLike, y: ArrayLike | None = None, **fit_params: Any
@@ -227,7 +239,7 @@ class EmpiricalPrior(BasePrior):
             .add(
                 mu_estimator=self.mu_estimator
                 if self.mu_estimator is not None
-                else EmpiricalMu(),
+                else EmpiricalMu(allow_new_assets=self.allow_new_assets),
                 method_mapping=skm.MethodMapping()
                 .add(caller="fit", callee="fit")
                 .add(caller="partial_fit", callee="partial_fit"),
@@ -235,7 +247,7 @@ class EmpiricalPrior(BasePrior):
             .add(
                 covariance_estimator=self.covariance_estimator
                 if self.covariance_estimator is not None
-                else EmpiricalCovariance(),
+                else EmpiricalCovariance(allow_new_assets=self.allow_new_assets),
                 method_mapping=skm.MethodMapping()
                 .add(caller="fit", callee="fit")
                 .add(caller="partial_fit", callee="partial_fit"),
@@ -272,6 +284,19 @@ class EmpiricalPrior(BasePrior):
         routed_params = skm.process_routing(self, method, **fit_params)
 
         first_call = not hasattr(self, _FITTED_ATTR)
+        expanded = False
+        if self.allow_new_assets:
+            # Validate the entire incoming schema before either sub-estimator updates.
+            _, expanded = _validate_empirical_data(
+                copy.copy(self), X, first_call=first_call, allow_new_assets=True
+            )
+            for estimator in (self.mu_estimator, self.covariance_estimator):
+                if estimator is not None and not getattr(
+                    estimator, "allow_new_assets", False
+                ):
+                    raise ValueError(
+                        "Explicit moment estimators must enable allow_new_assets."
+                    )
 
         if first_call:
             self._validate_params()
@@ -317,11 +342,22 @@ class EmpiricalPrior(BasePrior):
 
         # we validate and convert to numpy after all models have been fitted to keep
         # features names information.
-        X = skv.validate_data(self, X, ensure_all_finite="allow-nan", reset=first_call)
+        X = skv.validate_data(
+            self, X, ensure_all_finite="allow-nan", reset=first_call or expanded
+        )
 
         # Accumulate returns with amortized O(1) appends
         if first_call:
             self._returns_buffer = _ArrayBuffer()
+        elif expanded:
+            history = self._returns_buffer.array
+            if history is not None:
+                history = np.pad(
+                    history,
+                    ((0, 0), (0, X.shape[1] - history.shape[1])),
+                    constant_values=np.nan,
+                )
+                self._returns_buffer = _ArrayBuffer(history)
         self._returns_buffer.append(X)
 
         if self.max_history is not None:
@@ -424,12 +460,12 @@ class EmpiricalPrior(BasePrior):
         self._zero_fill_warned_assets = set()
         self.mu_estimator_ = check_estimator(
             self.mu_estimator,
-            default=EmpiricalMu(),
+            default=EmpiricalMu(allow_new_assets=self.allow_new_assets),
             check_type=BaseMu,
         )
         self.covariance_estimator_ = check_estimator(
             self.covariance_estimator,
-            default=EmpiricalCovariance(),
+            default=EmpiricalCovariance(allow_new_assets=self.allow_new_assets),
             check_type=BaseCovariance,
         )
 

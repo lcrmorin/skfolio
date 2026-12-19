@@ -73,6 +73,22 @@ class _MaskedSummary:
             self.scale,
         )
 
+    def expanded(self, n_assets: int) -> _MaskedSummary:
+        """Add empty slots while preserving old moments and membership history."""
+        extra = n_assets - len(self.origin)
+        result = self.copy()
+        pads = ((0, extra), (0, extra)) if self.scatter is not None else (0, extra)
+        result.origin = np.pad(self.origin, (0, extra))
+        result.mean = np.pad(self.mean, pads)
+        result.mass = np.pad(self.mass, pads)
+        result.squared_mass = np.pad(self.squared_mass, pads)
+        result.counts = np.pad(self.counts, pads)
+        result.active = np.pad(self.active, (0, extra), constant_values=True)
+        result.reset_at = np.pad(self.reset_at, (0, extra))
+        if self.scatter is not None:
+            result.scatter = np.pad(self.scatter, pads)
+        return result
+
     def rescale(self, scale: float) -> None:
         """Change the common weight scale without changing relative masses."""
         ratio = self.scale / scale
