@@ -16,10 +16,12 @@ import numpy as np
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
+from skfolio.moments._empirical import _RollingWindow
 from skfolio.moments.covariance._base import BaseCovariance
-from skfolio.typing import ArrayLike
+from skfolio.typing import ArrayLike, FloatArray
 from skfolio.utils.tools import (
     _normalize_sample_weight,
+    _validate_positive_integer,
     _validate_sample_weight,
     apply_window_size,
 )
@@ -28,11 +30,17 @@ from skfolio.utils.tools import (
 class EmpiricalCovariance(BaseCovariance):
     r"""Empirical Covariance estimator.
 
+    ``fit`` resets the estimate; ``partial_fit`` updates it with unweighted,
+    finite observations in a fixed asset order. Incremental updates maintain
+    centered second moments, independently of any positive-definite repair.
+
     Parameters
     ----------
     window_size : int, optional
         Window size. The model is fitted on the last `window_size` observations.
-        The default (`None`) is to use all the data.
+        The default (`None`) uses all observations since the last reset.
+        With ``partial_fit``, old observations leave the window as new ones arrive.
+        Changing this parameter, `ddof` or `assume_centered` requires ``fit``.
 
     ddof : int, default=1
         Normalization is by `(n_observations - ddof)`.
@@ -75,12 +83,20 @@ class EmpiricalCovariance(BaseCovariance):
     Attributes
     ----------
     covariance_ : ndarray of shape (n_assets, n_assets)
-        Estimated covariance matrix.
+        Estimated covariance matrix. During incremental warmup it contains NaN:
+        at least ``ddof + 1`` observations are needed, and at least two when
+        centering. Batch ``fit`` still requires an estimable covariance.
 
     location_ : ndarray of shape (n_assets,)
         Estimated location, i.e. the estimated mean.
         Use for compatibility with scikit-learn Covariance estimators and for
         mahalanobis and score methods.
+
+    n_samples_seen_ : int
+        Total number of observations processed since the last reset.
+
+    n_observations_ : int
+        Number of observations currently contributing to the estimate.
 
     n_features_in_ : int
         Number of assets seen during `fit`.
@@ -93,6 +109,16 @@ class EmpiricalCovariance(BaseCovariance):
     # Preserve unweighted results in existing metadata-routing pipelines.
     # TODO: Remove WARN after an announced transition to explicit weight requests.
     __metadata_request__fit: ClassVar[dict[str, str]] = {"sample_weight": skm.WARN}
+
+    n_samples_seen_: int
+    n_observations_: int
+    _stream_parameters: tuple[int | None, int, bool]
+    _weighted_fit: bool
+    _origin: FloatArray
+    _mean: FloatArray
+    _scatter: FloatArray
+    _window: _RollingWindow | None
+    _since_refresh: int
 
     def __init__(
         self,
@@ -143,7 +169,9 @@ class EmpiricalCovariance(BaseCovariance):
         self : EmpiricalCovariance
             Fitted estimator.
         """
-        X = skv.validate_data(self, X)
+        X = skv.validate_data(self, X, dtype=float)
+        if self.window_size is not None:
+            _validate_positive_integer(self.window_size, "window_size")
         n_observations_full = X.shape[0]
         X = apply_window_size(X, window_size=self.window_size)
 
@@ -188,12 +216,153 @@ class EmpiricalCovariance(BaseCovariance):
             # Square-root weighting lets NumPy use a symmetric matrix product.
             scaled = deviations * np.sqrt(weights)[:, np.newaxis]
             covariance = scaled.T @ scaled / correction
-        elif self.assume_centered:
-            self.location_ = np.zeros(X.shape[1])
-            covariance = (X.T @ X) / (n_observations - self.ddof)
         else:
-            self.location_ = X.mean(axis=0)
-            covariance = np.atleast_2d(np.cov(X, rowvar=False, ddof=self.ddof))
+            origin = X[0].copy()
+            mean, scatter = _centered_moments(X - origin)
+            self.location_ = (
+                np.zeros(X.shape[1]) if self.assume_centered else origin + mean
+            )
+            covariance = (X.T @ X if self.assume_centered else scatter.copy()) / (
+                n_observations - self.ddof
+            )
 
         self._set_covariance(covariance)
+        self._weighted_fit = sample_weight is not None
+        self._stream_parameters = (self.window_size, self.ddof, self.assume_centered)
+        self.n_samples_seen_ = n_observations_full
+        self.n_observations_ = n_observations
+        self._since_refresh = 0
+        self._window = None
+        if sample_weight is None:
+            self._origin, self._mean, self._scatter = origin, mean, scatter
+            if self.window_size is not None:
+                self._window = _RollingWindow(self.window_size, X.shape[1])
+                self._window.append(X)
         return self
+
+    def partial_fit(self, X: ArrayLike, y: None = None) -> EmpiricalCovariance:
+        """Update covariance with one row or a block of new, unweighted returns.
+
+        Rows must arrive in chronological order. A fixed window retains the most
+        recent observations across calls. Expanding updates store only moments;
+        rolling updates also store a bounded observation buffer. The covariance
+        is NaN during startup until enough observations are available. A window
+        too short to ever leave warmup is rejected.
+
+        Weighted batch fits cannot be continued with this unweighted method;
+        call ``fit`` without weights to reset first. An update that fails input
+        validation or covariance validation does not consume any observations.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_observations, n_assets)
+            Finite returns. Pass a single observation as a two-dimensional array.
+
+        y : Ignored
+            Not used, present for API consistency by convention.
+
+        Returns
+        -------
+        self : EmpiricalCovariance
+            Updated estimator.
+        """
+        first_call = not hasattr(self, "n_samples_seen_")
+        parameters = (self.window_size, self.ddof, self.assume_centered)
+        if not first_call:
+            if self._weighted_fit:
+                raise ValueError("Call fit without sample_weight before partial_fit.")
+            if parameters != self._stream_parameters:
+                raise ValueError(
+                    "Changing moment parameters requires fit to reset state."
+                )
+        if not isinstance(self.ddof, numbers.Integral) or self.ddof < 0:
+            raise ValueError(f"ddof must be a non-negative integer, got {self.ddof}")
+        minimum = max(self.ddof + 1, 1 if self.assume_centered else 2)
+        if self.window_size is not None:
+            _validate_positive_integer(self.window_size, "window_size")
+            if self.window_size < minimum:
+                raise ValueError(
+                    "window_size is too small to estimate this covariance."
+                )
+        X = skv.validate_data(self, X, reset=first_call, dtype=float)
+        n_new, n_assets = X.shape
+        window = None if first_call else self._window
+        since_refresh = 0 if first_call else self._since_refresh
+        rebuild = first_call or (
+            self.window_size is not None and n_new >= self.window_size
+        )
+        # Periodically recompute from retained rows to bound downdate roundoff.
+        # This costs one batch calculation per window, rather than per update.
+        refresh = window is not None and since_refresh + n_new >= len(window.values)
+        if rebuild or refresh:
+            retained = X
+            if not rebuild and window is not None:
+                retained = np.concatenate((window.array(), X))
+            retained = apply_window_size(retained, window_size=self.window_size)
+            origin = retained[0].copy()
+            mean, scatter = _centered_moments(retained - origin)
+            count = len(retained)
+            since_refresh = 0
+        else:
+            origin = self._origin
+            mean, scatter = self._mean, self._scatter
+            count = self.n_observations_
+            if window is not None:
+                expired = window.expired(n_new)
+                if len(expired):
+                    removed_mean, removed_scatter = _centered_moments(expired - origin)
+                    remaining = count - len(expired)
+                    delta = removed_mean - mean
+                    scatter = (
+                        scatter
+                        - removed_scatter
+                        - np.outer(delta, delta) * (count * len(expired) / remaining)
+                    )
+                    mean = mean - delta * (len(expired) / remaining)
+                    count = remaining
+            incoming_mean, incoming_scatter = _centered_moments(X - origin)
+            delta = incoming_mean - mean
+            scatter = (
+                scatter
+                + incoming_scatter
+                + np.outer(delta, delta) * (count * n_new / (count + n_new))
+            )
+            mean = mean + delta * (n_new / (count + n_new))
+            count += n_new
+            since_refresh += n_new
+
+        location = origin + mean
+        if count < minimum:
+            covariance = np.full((n_assets, n_assets), np.nan)
+        else:
+            covariance = scatter.copy()
+            if self.assume_centered:
+                covariance += count * np.outer(location, location)
+            covariance /= count - self.ddof
+        # Validate/repair a copy; repairs must never become the next raw moment.
+        self._set_covariance(covariance)
+        if first_call:
+            window = (
+                None
+                if self.window_size is None
+                else _RollingWindow(self.window_size, n_assets)
+            )
+            self.n_samples_seen_ = 0
+        if window is not None:
+            window.append(X)
+        self._origin, self._mean, self._scatter = origin, mean, scatter
+        self._window = window
+        self._since_refresh = since_refresh
+        self._stream_parameters = parameters
+        self._weighted_fit = False
+        self.n_samples_seen_ += n_new
+        self.n_observations_ = count
+        self.location_ = np.zeros(n_assets) if self.assume_centered else location
+        return self
+
+
+def _centered_moments(X: FloatArray) -> tuple[FloatArray, FloatArray]:
+    """Return a block's mean and unnormalized centered second moment."""
+    mean = X.mean(axis=0)
+    deviations = X - mean
+    return mean, deviations.T @ deviations
