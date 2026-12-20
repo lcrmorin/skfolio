@@ -93,3 +93,21 @@ def test_large_offset_long_stream():
 def test_invalid_window(window):
     with pytest.raises(ValueError):
         EmpiricalMu(window_size=window).partial_fit([[1, 2]])
+
+
+@pytest.mark.parametrize("window", [None, 31])
+@pytest.mark.parametrize("weighted_update", [False, True])
+def test_batch_mean_matches_numpy_then_continues(window, weighted_update):
+    X = np.random.default_rng(108).normal(size=(100, 4))
+    model = EmpiricalMu(window_size=window).fit(X[:60])
+    first = X[:60] if window is None else X[29:60]
+    np.testing.assert_array_equal(model.mu_, first.mean(axis=0))
+    weights = np.r_[np.ones(60), np.full(40, 2.0 if weighted_update else 1.0)]
+    for i in range(60, len(X)):
+        model.partial_fit(
+            X[i : i + 1], sample_weight=weights[i : i + 1] if weighted_update else None
+        )
+    start = 0 if window is None else len(X) - window
+    np.testing.assert_allclose(
+        model.mu_, np.average(X[start:], axis=0, weights=weights[start:]), atol=1e-14
+    )
