@@ -266,3 +266,59 @@ def test_rolling_rank_loss_falls_back_then_recovers():
     assert observed_fallback
     assert model.n_precision_fallbacks_ > 0
     assert model._precision is not None
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_solve_snapshot_owns_fixed_system_and_validates_queries(fallback):
+    rng = np.random.default_rng(92)
+    X = rng.normal(size=(90, 5))
+    model = _RollingInverseCovariance(
+        window_size=40, max_condition=1.01 if fallback else 1e8
+    ).fit(X[:40])
+    covariance = model.covariance_.copy()
+    snapshot = model._solve_snapshot()
+    assert snapshot._is_precision is not fallback
+    assert not snapshot._matrix.flags.writeable
+    stored = model.cholesky_ if fallback else model._precision
+    assert not np.shares_memory(snapshot._matrix, stored)
+
+    # Both direct mutation and ordinary updates leave the old solve problem fixed.
+    model.covariance_ *= 2
+    fresh = model._solve_snapshot()
+    np.testing.assert_allclose(fresh.solve(np.eye(5)), np.linalg.inv(2 * covariance))
+    model.partial_fit(X[40:])
+    rhs = rng.normal(size=(5, 2))
+    for _ in range(12):
+        expected = np.linalg.solve(covariance, rhs)
+        result = snapshot.solve(rhs)
+        np.testing.assert_allclose(result, expected, rtol=2e-12, atol=1e-12)
+        # A later query depends on the earlier solve, so these cannot be batched.
+        rhs = 0.1 * result / np.linalg.norm(result) + 1
+    np.testing.assert_allclose(
+        snapshot.solve(np.ones(5)), np.linalg.solve(covariance, np.ones(5))
+    )
+    for invalid in (np.ones(4), np.ones((5, 1, 1)), [np.inf] * 5, [np.nan] * 5):
+        with pytest.raises(ValueError):
+            snapshot.solve(invalid)
+
+
+def test_solve_snapshot_rejects_warmup_and_matches_repair_fallback():
+    from sklearn.exceptions import NotFittedError
+
+    model = _RollingInverseCovariance()
+    with pytest.raises(NotFittedError):
+        model._solve_snapshot()
+    X = np.random.default_rng(93).normal(size=(40, 4))
+    model.partial_fit(X[:1])
+    with pytest.raises(ValueError, match="finite"):
+        model._solve_snapshot()
+    X[:, -1] = X[:, 0]
+    with pytest.warns(UserWarning):
+        model.fit(X)
+    snapshot = model._solve_snapshot()
+    assert not snapshot._is_precision
+    np.testing.assert_allclose(snapshot.solve(np.eye(4)), model.solve(np.eye(4)))
+    # Snapshot creation retains the base solver's rejection of a corrupted factor.
+    model.cholesky_ = np.full((4, 4), np.nan)
+    with pytest.raises(ValueError):
+        model._solve_snapshot()
