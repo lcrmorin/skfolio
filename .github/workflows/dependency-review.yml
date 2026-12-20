@@ -8,6 +8,10 @@ permissions:
 
 jobs:
   review:
+    # The dependency-review API returns 403 when the base repository is a fork.
+    # This still runs for fork-origin PRs targeting the upstream repository.
+    # https://docs.github.com/en/rest/dependency-graph/dependency-review
+    if: ${{ github.event.repository.fork == false }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -16,3 +20,13 @@ jobs:
           fail-on-severity: high
           allow-licenses: MIT,BSD-3-Clause,BSD-2-Clause,Apache-2.0,ISC
           comment-summary-in-pr: true
+
+  fork-notice:
+    if: ${{ github.event.repository.fork == true }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Explain unavailable dependency review
+        run: |
+          echo '::notice title=Dependency review unavailable on forks::GitHub does not support the dependency-review API when the base repository is a fork. Review will run on the upstream pull request.'
+          echo 'Dependency review was **not performed**: GitHub returns 403 for this API on fork repositories. The upstream pull request retains its dependency review.' >> "$GITHUB_STEP_SUMMARY"
