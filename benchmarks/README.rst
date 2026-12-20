@@ -237,3 +237,31 @@ loss. Input validation, unsafe downdate rejection, inverse condition/residual ch
 and scheduled rebuilds remain enabled. With 64 centered row updates the inverse
 refresh is exercised; a 300-update / 252-window run also covers the longer Cholesky
 refresh interval and the moment-window refresh. No production default is changed.
+
+Nearest-disabled stability audit
+--------------------------------
+
+Run the independent stress audit before interpreting the nearest timing savings::
+
+    PYTHONPATH=src python benchmarks/audit_rolling_inverse_stability.py \
+        --output /tmp/rolling-inverse-stability.json
+
+The correctness phase is untimed. It covers prescribed condition numbers,
+exact duplicate assets, insufficient samples, weighted near-rank loss, disparate
+variances, pairwise-indefinite covariance, rolling loss of rank and recovery,
+and gradually worsening conditioning. It compares inverse, fresh Cholesky and
+maintained Cholesky with both nearest settings. Static spectral cases also use
+an independent 80-digit inverse of the represented covariance matrix.
+
+The JSON records failures, not just finite solutions. In particular, rejecting
+an inverse cache does not make its Cholesky fallback well-conditioned. A small
+normwise backward error can coexist with a large identity/actual-RHS residual.
+The proposed condition and query gates are diagnostics only: they do not change
+estimator behavior. A few residual probes are not a full inverse certificate.
+
+A separate microbenchmark times candidate checks using prebuilt matrices and
+factors; initial factorization is excluded from the LAPACK condition estimate.
+``--skip-costs`` runs only the untimed audit. The stress tests include strict
+expected failures for the proposed stronger fallback and between-audit
+contracts, so passing the test command must not be reported as all safeguards
+being sufficient. No validation default or repair policy is changed here.
