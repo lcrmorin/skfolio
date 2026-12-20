@@ -166,3 +166,41 @@ The benchmark also reports CPU time and the minimum/maximum total wall times
 across repeats. Treat small median differences cautiously when repeat ranges
 overlap or wall and CPU time disagree. Use ``--methods cached_factor inverse``
 for a focused comparison without repeating the other two controls.
+
+Private solver snapshots and dependent queries
+---------------------------------------------
+
+The inverse follow-up also provides a private ``_solve_snapshot()`` experiment.
+It owns a read-only copy of the current checked precision, or a safe Cholesky
+factor when inverse maintenance is unavailable. Every new RHS is still validated.
+The snapshot deliberately solves that fixed covariance after the estimator is
+updated or mutated: callers must obtain a new snapshot after each observation to
+use the latest online estimate. Ordinary ``solve()`` retains its existing behavior.
+This is online moment estimation, not an online portfolio-allocation algorithm.
+
+For complete-data streams, the inverse itself is updated with Sherman-Morrison
+rank modifications, not recomputed at every observation. Initialization, periodic
+refreshes and failed numerical checks rebuild it; masked/membership updates use
+rebuilding rather than the complete-data formula. The surrounding covariance
+validation still performs eigenvalue and Cholesky checks at each observation.
+Periodic full residual audits and inverse rebuilds also have cubic cost. Therefore
+the complete guarded pipeline is not an O(n_assets**2)-per-observation algorithm,
+despite the quadratic rank-update kernel. Snapshot reuse changes solve overhead,
+not that covariance-validation policy.
+
+Compare both solver-access paths in one run so method/access order rotates::
+
+    PYTHONPATH=src python benchmarks/benchmark_rolling_inverse.py \
+        --assets 100 500 1000 --updates 80 --queries 32 --repeats 3 \
+        --methods cached_factor inverse --solver-access estimator snapshot \
+        --query-mode dependent
+
+Each dependent RHS adds a bounded contribution from the previous solution, so
+those calls cannot be batched. The benchmark takes a fresh snapshot after every
+online update; its copy/validation cost is included in solve time. It compares
+an inverse snapshot with an equally reusable Cholesky snapshot, not only with
+ordinary repeated estimator calls. Every conditional solve is checked against
+freshly recomputed rolling covariance outside timing. ``speedup_vs_cached`` uses
+the same access mode; ``speedup_vs_estimator`` compares each method with its own
+regular-call path. These query chains are a synthetic solve workload, not an
+end-to-end MeanRisk speed measurement. Also retain the independent batched control.
