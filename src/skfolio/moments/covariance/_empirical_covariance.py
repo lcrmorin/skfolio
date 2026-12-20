@@ -326,11 +326,30 @@ class EmpiricalCovariance(BaseCovariance):
         )
         if reset and not np.any(retained_weights > 0):
             raise ValueError("sample_weight must contain at least one positive weight.")
+        if reset:
+            if self.ddof >= len(retained_weights):
+                raise ValueError(
+                    "ddof must be strictly less than the number of observations"
+                )
+            if sample_weight is not None:
+                normalized = retained_weights / retained_weights.max()
+                mass = float(normalized.sum())
+                correction = (
+                    mass - int(self.ddof) * float(normalized @ normalized) / mass
+                )
+                minimum_positive = 1 if self.assume_centered else 2
+                if (
+                    correction <= len(normalized) * np.finfo(float).eps * mass
+                    or np.count_nonzero(normalized) < minimum_positive
+                ):
+                    raise ValueError(
+                        "sample_weight gives too few effective observations for ddof."
+                    )
         mask = _validate_mask(X=X, mask=active_mask, name="active_mask")
         previous_masked = None if first_call else self._masked_summary
         if (
             expanded
-            or mask is not None
+            or (mask is not None and not mask.all())
             or np.isnan(X).any()
             or previous_masked is not None
         ):
@@ -357,19 +376,6 @@ class EmpiricalCovariance(BaseCovariance):
         )
         estimable = denominator > state.n_rows * np.finfo(float).eps * state.mass
         estimable = estimable and state.n_positive >= (1 if self.assume_centered else 2)
-        if reset:
-            if self.ddof >= state.n_rows:
-                raise ValueError(
-                    "ddof must be strictly less than the number of observations"
-                )
-            if state.mass <= 0:
-                raise ValueError(
-                    "sample_weight must contain at least one positive weight."
-                )
-            if sample_weight is not None and not estimable:
-                raise ValueError(
-                    "sample_weight gives too few effective observations for ddof."
-                )
         location = state.origin + state.mean
         if state.scatter is None:
             raise RuntimeError("Covariance estimation requires second moments.")
