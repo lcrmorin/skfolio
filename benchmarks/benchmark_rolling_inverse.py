@@ -14,7 +14,7 @@ import csv
 import platform
 import sys
 from statistics import median
-from time import perf_counter
+from time import perf_counter, process_time
 
 import numpy as np
 import scipy.linalg as sla
@@ -64,7 +64,7 @@ def _run(
 ) -> dict:
     """Measure updates and repeated solves separately and verify independent references."""
     model = _model(method, window).fit(X[:window])
-    updates = solves = 0.0
+    updates = solves = cpu = 0.0
     packed = np.concatenate(queries, axis=1) if query_mode == "batched" else None
     fingerprints = []
     max_residual = max_forward = 0.0
@@ -76,6 +76,7 @@ def _run(
     )
     initial = {name: getattr(model, name, 0) for name in counters}
     for i in range(window, len(X)):
+        cpu_start = process_time()
         start = perf_counter()
         model.partial_fit(X[i : i + 1])
         updated = perf_counter()
@@ -86,6 +87,7 @@ def _run(
             combined = model.solve(packed)
             finished = perf_counter()
             results = np.split(combined, len(queries), axis=1)
+        cpu += process_time() - cpu_start
         updates += updated - start
         solves += finished - updated
         fingerprints.append(
@@ -119,6 +121,7 @@ def _run(
         update_ms=updates * 1000,
         solve_ms=solves * 1000,
         total_ms=(updates + solves) * 1000,
+        cpu_ms=cpu * 1000,
         fingerprints=np.asarray(fingerprints),
         max_residual=max_residual,
         max_forward_error=max_forward,
@@ -144,6 +147,12 @@ def main() -> None:
     )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--seed", type=int, default=105)
+    parser.add_argument(
+        "--methods",
+        nargs="+",
+        default=["fresh_factor", "cached_factor", "rank_cholesky", "inverse"],
+        choices=["fresh_factor", "cached_factor", "rank_cholesky", "inverse"],
+    )
     parser.add_argument("--window", type=int, help="Default: max(252, 2 * assets)")
     args = parser.parse_args()
     if (
@@ -155,7 +164,7 @@ def main() -> None:
         parser.error(
             "Use more rolling observations than assets in this timing benchmark"
         )
-    methods = ["fresh_factor", "cached_factor", "rank_cholesky", "inverse"]
+    methods = args.methods
     print(
         f"# Python={platform.python_version()}, NumPy={np.__version__}, platform={platform.platform()}"
     )
@@ -174,6 +183,9 @@ def main() -> None:
         "update_ms",
         "solve_ms",
         "total_ms",
+        "cpu_ms",
+        "min_total_ms",
+        "max_total_ms",
         "speedup_vs_fresh",
         "speedup_vs_cached",
         "max_residual",
@@ -228,8 +240,16 @@ def main() -> None:
                             atol=1e-10,
                         )
                         timings[method].append(result)
-                fresh = median(r["total_ms"] for r in timings["fresh_factor"])
-                cached = median(r["total_ms"] for r in timings["cached_factor"])
+                fresh = (
+                    median(r["total_ms"] for r in timings["fresh_factor"])
+                    if "fresh_factor" in timings
+                    else None
+                )
+                cached = (
+                    median(r["total_ms"] for r in timings["cached_factor"])
+                    if "cached_factor" in timings
+                    else None
+                )
                 for method in methods:
                     result = {
                         name: checked[method][name]
@@ -239,7 +259,7 @@ def main() -> None:
                     result.update(
                         {
                             name: median(r[name] for r in timings[method])
-                            for name in ("update_ms", "solve_ms", "total_ms")
+                            for name in ("update_ms", "solve_ms", "total_ms", "cpu_ms")
                         }
                     )
                     result.update(
@@ -250,8 +270,14 @@ def main() -> None:
                         rhs_columns=args.rhs_columns,
                         query_mode=args.query_mode,
                         method=method,
-                        speedup_vs_fresh=fresh / result["total_ms"],
-                        speedup_vs_cached=cached / result["total_ms"],
+                        min_total_ms=min(r["total_ms"] for r in timings[method]),
+                        max_total_ms=max(r["total_ms"] for r in timings[method]),
+                        speedup_vs_fresh=fresh / result["total_ms"]
+                        if fresh is not None
+                        else None,
+                        speedup_vs_cached=cached / result["total_ms"]
+                        if cached is not None
+                        else None,
                     )
                     writer.writerow(
                         {
