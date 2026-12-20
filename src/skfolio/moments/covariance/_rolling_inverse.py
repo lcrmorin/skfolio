@@ -16,7 +16,6 @@ from skfolio.moments._cholesky import _try_cholesky
 from skfolio.moments._empirical import _EmpiricalSummary
 from skfolio.moments.covariance._empirical_covariance import EmpiricalCovariance
 from skfolio.typing import ArrayLike, FloatArray
-from skfolio.utils.stats import safe_cholesky
 
 
 def _validate_rhs(rhs: ArrayLike, n_assets: int) -> FloatArray:
@@ -27,32 +26,108 @@ def _validate_rhs(rhs: ArrayLike, n_assets: int) -> FloatArray:
     return values
 
 
+_SOLVE_RTOL = 1e-9
+
+
+def _factor_rcond(covariance: FloatArray, factor: FloatArray) -> float:
+    """Estimate reciprocal conditioning from an existing factor in quadratic work."""
+    if not np.isfinite(factor).all() or np.any(np.diag(factor) <= 0):
+        raise ValueError("Invalid Cholesky factor.")
+    rcond, info = sla.get_lapack_funcs("pocon", (factor,))(
+        factor, np.linalg.norm(covariance, 1), uplo="L"
+    )
+    if info != 0 or not np.isfinite(rcond):
+        raise np.linalg.LinAlgError("Could not estimate Cholesky conditioning.")
+    return float(rcond)
+
+
+def _require_condition(rcond: float, max_condition: float) -> None:
+    """Reject unsafe inference explicitly; never insert an implicit ridge."""
+    if rcond < 1 / max_condition:
+        raise np.linalg.LinAlgError(
+            "Covariance exceeds max_condition; explicitly regularize the "
+            "covariance or wait for a better-conditioned observation window."
+        )
+
+
+def _check_solve(
+    covariance: FloatArray, solution: FloatArray, rhs: FloatArray
+) -> FloatArray:
+    """Check every actual RHS using relative infinity residuals, including zero RHSs.
+
+    This checks the requested solve, not the action on all possible directions.
+    Finite results and residuals are required even when arithmetic overflows.
+    """
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        residual = covariance @ solution - rhs
+        error = np.max(np.abs(residual), axis=0)
+        scale = np.max(np.abs(rhs), axis=0)
+        relative = np.divide(error, scale, out=np.zeros_like(error), where=scale != 0)
+    if (
+        not np.isfinite(solution).all()
+        or not np.isfinite(residual).all()
+        or not np.isfinite(relative).all()
+        or np.any((scale == 0) & (error != 0))
+        or np.any(relative > _SOLVE_RTOL)
+    ):
+        raise np.linalg.LinAlgError(
+            "Solve residual exceeds 1e-9; rebuild or explicitly regularize "
+            "the covariance before inference."
+        )
+    return solution
+
+
 @dataclass(frozen=True, slots=True)
 class _CovarianceSolveSnapshot:
     """Private fixed-covariance solver for repeated, possibly dependent queries.
 
     Construction owns a read-only copy of an already checked precision or lower
-    Cholesky factor. Later estimator updates or mutations cannot change this solve
-    problem. The caller must take a new snapshot to use an updated covariance.
-    This does not bypass estimator covariance validation or inverse audits.
+    Cholesky factor and the corresponding covariance. Each actual solve must
+    satisfy the relative residual tolerance. Later estimator updates or mutations
+    cannot change this solve problem. Take a new snapshot for a new covariance.
+    This does not replace estimator covariance validation or periodic inverse audits.
     """
 
     _matrix: FloatArray
+    _covariance: FloatArray
     _is_precision: bool
+    _max_condition: float = 1e8
 
     def __post_init__(self) -> None:
         matrix = skv.check_array(self._matrix, dtype=float, order="F", copy=True)
         if matrix.shape[0] != matrix.shape[1]:
             raise ValueError("A solve snapshot requires a square matrix.")
+        covariance = skv.check_array(
+            self._covariance, dtype=float, order="F", copy=True
+        )
+        if covariance.shape != matrix.shape:
+            raise ValueError(
+                "The snapshot covariance and solver must have matching shapes."
+            )
+        if not np.isfinite(self._max_condition) or self._max_condition <= 1:
+            raise ValueError("max_condition must be finite and greater than one")
+        if self._is_precision:
+            with np.errstate(over="ignore", invalid="ignore"):
+                condition = np.linalg.norm(covariance, 1) * np.linalg.norm(matrix, 1)
+            if not np.isfinite(condition) or condition > self._max_condition:
+                raise np.linalg.LinAlgError("Covariance exceeds max_condition.")
+        else:
+            _require_condition(_factor_rcond(covariance, matrix), self._max_condition)
         matrix.setflags(write=False)
+        covariance.setflags(write=False)
         object.__setattr__(self, "_matrix", matrix)
+        object.__setattr__(self, "_covariance", covariance)
 
     def solve(self, rhs: ArrayLike) -> FloatArray:
         """Solve against the fixed snapshot while validating every new RHS."""
         values = _validate_rhs(rhs, len(self._matrix))
-        if self._is_precision:
-            return self._matrix @ values
-        return sla.cho_solve((self._matrix, True), values, check_finite=False)
+        with np.errstate(over="ignore", invalid="ignore"):
+            result = (
+                self._matrix @ values
+                if self._is_precision
+                else sla.cho_solve((self._matrix, True), values, check_finite=False)
+            )
+        return _check_solve(self._covariance, result, values)
 
 
 def _precision_modify(
@@ -83,7 +158,9 @@ class _RollingInverseCovariance(EmpiricalCovariance):
     This is not a public estimator. It reuses the empirical moment update vectors,
     including mean shifts. Count rank modifications, not calls, toward rebuilding.
     Check the full inverse residual periodically and a condition bound each time.
-    Ill-conditioned, repaired or nonfinite states fall back to Cholesky inference.
+    Cholesky fallback is screened against the same condition limit; unsafe solves
+    raise LinAlgError without changing moments or silently adding a ridge. Every
+    returned solve is checked per RHS against a relative infinity residual of 1e-9.
     Missing data and schema changes never reuse complete-data rank updates.
     """
 
@@ -130,6 +207,7 @@ class _RollingInverseCovariance(EmpiricalCovariance):
         self.n_precision_rebuilds_ = 0
         self.n_precision_fallbacks_ = 0
         self.n_residual_checks_ = 0
+        self.n_factor_condition_checks_ = 0
         self._inverse_age = 0
         self._checked_age = 0
         self._raw_inverse = None
@@ -191,6 +269,8 @@ class _RollingInverseCovariance(EmpiricalCovariance):
     ) -> None:
         """Commit a checked precision or rebuild/fall back using the actual covariance."""
         self.cholesky_ = self._raw_cholesky = None
+        self._conditioned_factor = None
+        self.factor_rcond_ = 0.0
         self._raw_inverse = self._precision = None
         snapshot = self.covariance_.copy()
         snapshot.setflags(write=False)
@@ -216,7 +296,17 @@ class _RollingInverseCovariance(EmpiricalCovariance):
                 factor if repaired or factor is None else factor / np.sqrt(denominator)
             )
             self._last_inverse_action = "rebuild"
-            if factor is not None and not repaired:
+            if factor is not None:
+                self.n_factor_condition_checks_ += 1
+                self.factor_rcond_ = _factor_rcond(
+                    self.covariance_ if repaired else raw_moment, factor
+                )
+                self._conditioned_factor = self.cholesky_
+            if (
+                factor is not None
+                and not repaired
+                and self.factor_rcond_ >= 1 / self.max_condition
+            ):
                 inverse = sla.cho_solve((factor, True), np.eye(len(factor)))
                 logdet = float(2 * np.log(np.diag(factor)).sum())
                 if not self._condition_ok(raw_moment, inverse) or not self._residual_ok(
@@ -224,12 +314,8 @@ class _RollingInverseCovariance(EmpiricalCovariance):
                 ):
                     inverse = None
             if inverse is None:
-                # Preserve the base solver's factorization/regularization contract,
-                # including rounding-sensitive singular covariance matrices.
-                try:
-                    self.cholesky_ = safe_cholesky(self.covariance_)
-                except ValueError:
-                    self.cholesky_ = None
+                # Keep the factor for diagnostics. Inference checks its condition
+                # and raises when unsafe; covariance accumulation can still recover.
                 self.n_precision_fallbacks_ += 1
                 self._last_inverse_action = "cholesky_fallback"
         else:
@@ -268,46 +354,86 @@ class _RollingInverseCovariance(EmpiricalCovariance):
             self._inverse_snapshot, self.covariance_
         )
 
+    def _get_cholesky(self, covariance: FloatArray) -> FloatArray:
+        """Return a condition-screened factor, without implicit regularization."""
+        if not np.isfinite(covariance).all():
+            raise ValueError(
+                "Covariance must be finite before solving a linear system."
+            )
+        factor = getattr(self, "cholesky_", None)
+        current = np.array_equal(getattr(self, "_factor_covariance", None), covariance)
+        if factor is not None and current:
+            if factor is getattr(self, "_conditioned_factor", None):
+                rcond = self.factor_rcond_
+            else:
+                rcond = _factor_rcond(covariance, factor)
+        else:
+            try:
+                factor = sla.cholesky(covariance, lower=True, check_finite=False)
+            except np.linalg.LinAlgError as error:
+                raise np.linalg.LinAlgError(
+                    "Covariance is singular or not positive definite; explicitly "
+                    "regularize it before inference."
+                ) from error
+            rcond = _factor_rcond(covariance, factor)
+        _require_condition(rcond, self.max_condition)
+        return factor
+
     def solve(self, rhs: ArrayLike) -> FloatArray:
-        """Reuse a checked precision for finite systems; otherwise use the base solver."""
+        """Return a checked solve or raise; unsafe queries never change learned state."""
         skv.check_is_fitted(self, "covariance_")
+        values = _validate_rhs(rhs, len(self.covariance_))
         precision: FloatArray | None = getattr(self, "_precision", None)
-        if precision is None or not self._has_current_precision():
-            return super().solve(rhs)
-        values = _validate_rhs(rhs, self.n_features_in_)
-        return precision @ values
+        with np.errstate(over="ignore", invalid="ignore"):
+            result = (
+                precision @ values
+                if precision is not None and self._has_current_precision()
+                else sla.cho_solve(
+                    (self._get_cholesky(self.covariance_), True),
+                    values,
+                    check_finite=False,
+                )
+            )
+        return _check_solve(self.covariance_, result, values)
 
     def _solve_snapshot(self) -> _CovarianceSolveSnapshot:
-        """Freeze this covariance's solver; subsequent updates need a new snapshot.
+        """Freeze this covariance's checked solver, retaining per-query safeguards.
 
-        Unlike solve(), the returned object deliberately solves the old system
-        after the estimator changes. Singular/repaired states use the same safe
-        Cholesky fallback as solve(). This is a private experimental interface.
+        The snapshot deliberately solves the old system after estimator updates.
+        Unsafe conditioning or query residuals raise, as they do in solve().
         """
         skv.check_is_fitted(self, "covariance_")
         precision: FloatArray | None = getattr(self, "_precision", None)
         if precision is not None and self._has_current_precision():
-            return _CovarianceSolveSnapshot(precision, _is_precision=True)
-        if not np.isfinite(self.covariance_).all():
-            raise ValueError(
-                "Covariance must be finite before solving a linear system."
+            return _CovarianceSolveSnapshot(
+                precision,
+                self.covariance_,
+                _is_precision=True,
+                _max_condition=self.max_condition,
             )
         return _CovarianceSolveSnapshot(
-            self._get_cholesky(self.covariance_), _is_precision=False
+            self._get_cholesky(self.covariance_),
+            self.covariance_,
+            _is_precision=False,
+            _max_condition=self.max_condition,
         )
 
     def score(self, X_test: ArrayLike, y: None = None) -> float:
         """Gaussian scoring with the checked precision and matching log determinant."""
         skv.check_is_fitted(self, "covariance_")
-        if not self._has_current_precision():
-            return super().score(X_test, y)
         data = skv.validate_data(
             self, X_test, reset=False, dtype=float, ensure_all_finite="allow-nan"
         )
         if not np.isfinite(data).all():
             return super().score(X_test, y)
         centered = data - self.location_
-        distances = np.sum((centered @ self._precision) * centered, axis=1)
+        solved = self.solve(centered.T).T
+        distances = np.sum(solved * centered, axis=1)
+        logdet = (
+            self._logdet
+            if self._has_current_precision()
+            else float(2 * np.log(np.diag(self._get_cholesky(self.covariance_))).sum())
+        )
         return float(
-            -0.5 * (self._logdet + distances.mean() + data.shape[1] * np.log(2 * np.pi))
+            -0.5 * (logdet + distances.mean() + data.shape[1] * np.log(2 * np.pi))
         )

@@ -175,8 +175,22 @@ def inspect(
         actual = model.solve(np.eye(p))
     except (ValueError, np.linalg.LinAlgError, NonPositiveVarianceError) as error:
         record.update(solve_success=False, solve_error=str(error))
+        if isinstance(model, _RollingInverseCovariance):
+            try:
+                model._solve_snapshot().solve(np.eye(p))
+            except (ValueError, np.linalg.LinAlgError):
+                record["snapshot_rejects"] = True
+            else:
+                raise AssertionError(
+                    "Snapshot bypassed direct-solve rejection"
+                ) from error
         return record
     record["solve_success"] = True
+    record["worst_rhs_inf_residual"] = float(
+        np.max(np.abs(covariance @ actual - np.eye(p)))
+    )
+    if isinstance(model, _RollingInverseCovariance):
+        assert record["worst_rhs_inf_residual"] <= 1e-9
     record["solution_norm_1"] = float(np.linalg.norm(actual, 1))
     record["identity_residual_inf"] = float(
         np.linalg.norm(covariance @ actual - np.eye(p), np.inf)

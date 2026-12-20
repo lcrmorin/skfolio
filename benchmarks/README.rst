@@ -107,8 +107,9 @@ controls, not a universal stability guarantee. By default, inverse candidates
 with condition bound above ``1e8`` or full residual infinity norm above ``1e-9``
 are rejected. Rebuilds use Cholesky solves, not an additional generic inverse.
 
-Warmup has no precision cache. Covariance repair or ill-conditioning uses the
-existing safe-Cholesky inference policy. Missing observations, structural exits,
+Warmup has no precision cache. Cholesky fallback now uses the same condition
+limit and per-query residual checks; unsafe inference raises without adding an
+implicit ridge. Covariance accumulation may continue and recover. Missing observations, structural exits,
 re-entry and appended asset columns rebuild rather than reuse a complete-data
 rank update. Snapshot checks prevent use of stale precision after a caller edits
 ``covariance_``. ``solve`` and finite-data ``score`` can use the inverse;
@@ -171,11 +172,15 @@ Private solver snapshots and dependent queries
 ---------------------------------------------
 
 The inverse follow-up also provides a private ``_solve_snapshot()`` experiment.
-It owns a read-only copy of the current checked precision, or a safe Cholesky
-factor when inverse maintenance is unavailable. Every new RHS is still validated.
+It owns read-only copies of the covariance and current precision or Cholesky
+factor. Fallback factors are condition-screened; every actual solve is checked
+per RHS against a relative infinity residual of 1e-9, including zero RHSs.
 The snapshot deliberately solves that fixed covariance after the estimator is
 updated or mutated: callers must obtain a new snapshot after each observation to
-use the latest online estimate. Ordinary ``solve()`` retains its existing behavior.
+use the latest online estimate. The private inverse's ordinary ``solve()`` uses
+the same query checks. Unsafe conditioning or residuals raise ``LinAlgError``;
+no implicit ridge is introduced. Covariance accumulation can continue and recover.
+The public ``EmpiricalCovariance`` inference policy is unchanged.
 This is online moment estimation, not an online portfolio-allocation algorithm.
 
 For complete-data streams, the inverse itself is updated with Sherman-Morrison
@@ -220,7 +225,10 @@ repeats. ``true`` remains the default. For example::
 ``cached_factor`` freshly factors each updated covariance once; ``rank_cholesky``
 maintains its Cholesky factor using rank updates; ``inverse`` maintains the guarded
 inverse. Each receives the same reusable snapshot interface. Snapshot copies and
-validation count toward solve time. Report both update time and update-plus-solve
+validation, factor condition screening and actual-RHS residual checks count
+toward solve time for all three snapshot methods. Ordinary Cholesky estimator
+access still has its public behavior; ``checked_queries`` identifies which rows
+use the stronger query policy. Report both update time and update-plus-solve
 time, including CPU time and repeat spread.
 
 The independent validation pass checks every covariance and solve against NumPy
@@ -256,12 +264,15 @@ an independent 80-digit inverse of the represented covariance matrix.
 The JSON records failures, not just finite solutions. In particular, rejecting
 an inverse cache does not make its Cholesky fallback well-conditioned. A small
 normwise backward error can coexist with a large identity/actual-RHS residual.
-The proposed condition and query gates are diagnostics only: they do not change
-estimator behavior. A few residual probes are not a full inverse certificate.
+The private inverse now rejects unsafe fallback factors and actual solve
+residuals. Alternative probe gates remain diagnostic only: a few residual probes
+are not a full inverse certificate. Periodic full audits remain enabled.
 
 A separate microbenchmark times candidate checks using prebuilt matrices and
 factors; initial factorization is excluded from the LAPACK condition estimate.
-``--skip-costs`` runs only the untimed audit. The stress tests include strict
-expected failures for the proposed stronger fallback and between-audit
-contracts, so passing the test command must not be reported as all safeguards
-being sufficient. No validation default or repair policy is changed here.
+``--skip-costs`` runs only the untimed audit. Former expected failures are now
+ordinary regression tests: they require rejection of ill-conditioned inference
+and a check on every returned solve. These are query guarantees, not a guarantee
+that the cached inverse meets a full-matrix tolerance between audits. The private
+experiment explicitly rejects unsafe inference; public validation and repair
+defaults are unchanged.

@@ -110,7 +110,8 @@ def test_long_stream_scale_changes_and_rebuilds(centered):
             reference = (delta.T * w) @ delta / denominator
             if np.linalg.cond(reference) > model.max_condition:
                 assert model._precision is None
-                assert np.isfinite(model.solve(np.eye(4))).all()
+                with pytest.raises(np.linalg.LinAlgError):
+                    model.solve(np.eye(4))
                 continue
             assert_inference(model, reference, np.eye(4), X[:3])
     assert model.n_precision_rebuilds_ > 20
@@ -123,23 +124,20 @@ def test_ill_conditioned_repaired_and_singular_fallbacks():
     model = _RollingInverseCovariance(nearest=False, max_condition=1e6).fit(X)
     assert model._precision is None
     assert model.cholesky_ is not None
-    expected = EmpiricalCovariance(nearest=False).fit(X)
-    np.testing.assert_allclose(
-        model.solve(np.ones(5)), expected.solve(np.ones(5)), rtol=1e-4
-    )
+    with pytest.raises(np.linalg.LinAlgError, match="max_condition"):
+        model.solve(np.ones(5))
     X[:, -1] = X[:, 0]
     model.fit(X)
-    # nearest=False leaves a singular matrix; the base regularized solver is retained.
     assert model._precision is None
-    assert np.isfinite(model.solve(np.ones(5))).all()
+    with pytest.raises(np.linalg.LinAlgError):
+        model.solve(np.ones(5))
     with pytest.warns(UserWarning):
         repaired = _RollingInverseCovariance().fit(X)
     assert repaired._precision is None
     assert repaired.n_precision_fallbacks_ == 1
-    reference = EmpiricalCovariance().fit(X)
-    np.testing.assert_allclose(
-        repaired.solve(np.ones(5)), reference.solve(np.ones(5)), rtol=1e-6
-    )
+    # Positive-definite repair alone is not a condition-number guarantee.
+    with pytest.raises(np.linalg.LinAlgError, match="max_condition"):
+        repaired.solve(np.ones(5))
 
 
 def test_periodic_audit_recovers_corrupted_candidate():
@@ -254,11 +252,8 @@ def test_rolling_rank_loss_falls_back_then_recovers():
             model.partial_fit(X[i : i + 1])
             if i == 15:
                 observed_fallback = model._precision is None
-                reference = EmpiricalCovariance(nearest=False)
-                reference.covariance_ = model.covariance_.copy()
-                np.testing.assert_allclose(
-                    model.solve(np.eye(4)), reference.solve(np.eye(4)), rtol=1e-12
-                )
+                with pytest.raises(np.linalg.LinAlgError):
+                    model.solve(np.eye(4))
             if np.linalg.cond(model.covariance_) < 1e5:
                 assert_inference(
                     model, np.cov(X[i - 7 : i + 1], rowvar=False), np.eye(4), X[:2]
@@ -272,15 +267,19 @@ def test_rolling_rank_loss_falls_back_then_recovers():
 def test_solve_snapshot_owns_fixed_system_and_validates_queries(fallback):
     rng = np.random.default_rng(92)
     X = rng.normal(size=(90, 5))
-    model = _RollingInverseCovariance(
-        window_size=40, max_condition=1.01 if fallback else 1e8
-    ).fit(X[:40])
+    model = _RollingInverseCovariance(window_size=40).fit(X[:40])
+    if fallback:
+        # Exercise the safe Cholesky branch without lowering the allowed condition
+        # number below that of this well-conditioned matrix.
+        model._precision = None
     covariance = model.covariance_.copy()
     snapshot = model._solve_snapshot()
     assert snapshot._is_precision is not fallback
     assert not snapshot._matrix.flags.writeable
     stored = model.cholesky_ if fallback else model._precision
     assert not np.shares_memory(snapshot._matrix, stored)
+    assert not np.shares_memory(snapshot._covariance, model.covariance_)
+    assert not snapshot._covariance.flags.writeable
 
     # Both direct mutation and ordinary updates leave the old solve problem fixed.
     model.covariance_ *= 2
@@ -315,10 +314,13 @@ def test_solve_snapshot_rejects_warmup_and_matches_repair_fallback():
     X[:, -1] = X[:, 0]
     with pytest.warns(UserWarning):
         model.fit(X)
+    with pytest.raises(np.linalg.LinAlgError, match="max_condition"):
+        model._solve_snapshot()
+    model.fit(np.random.default_rng(94).normal(size=(40, 4)))
+    model._precision = None
     snapshot = model._solve_snapshot()
     assert not snapshot._is_precision
     np.testing.assert_allclose(snapshot.solve(np.eye(4)), model.solve(np.eye(4)))
-    # Snapshot creation retains the base solver's rejection of a corrupted factor.
     model.cholesky_ = np.full((4, 4), np.nan)
     with pytest.raises(ValueError):
         model._solve_snapshot()
