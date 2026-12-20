@@ -161,3 +161,8 @@ queries cannot necessarily use this optimization. For example::
 
     PYTHONPATH=src python benchmarks/benchmark_rolling_inverse.py \
         --assets 100 500 1000 --updates 80 --queries 32 --query-mode batched --repeats 3
+
+The benchmark also reports CPU time and the minimum/maximum total wall times
+across repeats. Treat small median differences cautiously when repeat ranges
+overlap or wall and CPU time disagree. Use ``--methods cached_factor inverse``
+for a focused comparison without repeating the other two controls.
