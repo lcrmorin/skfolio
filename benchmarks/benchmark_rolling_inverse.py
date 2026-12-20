@@ -21,7 +21,10 @@ import scipy.linalg as sla
 from threadpoolctl import threadpool_limits
 
 from skfolio.moments import EmpiricalCovariance
-from skfolio.moments.covariance._rolling_inverse import _RollingInverseCovariance
+from skfolio.moments.covariance._rolling_inverse import (
+    _CovarianceSolveSnapshot,
+    _RollingInverseCovariance,
+)
 from skfolio.typing import FloatArray
 from skfolio.utils.stats import safe_cholesky
 
@@ -61,6 +64,7 @@ def _run(
     method: str,
     validate: bool,
     query_mode: str,
+    solver_access: str = "estimator",
 ) -> dict:
     """Measure updates and repeated solves separately and verify independent references."""
     model = _model(method, window).fit(X[:window])
@@ -80,11 +84,32 @@ def _run(
         start = perf_counter()
         model.partial_fit(X[i : i + 1])
         updated = perf_counter()
-        if packed is None:
-            results = [model.solve(rhs) for rhs in queries]
+        solve = model.solve
+        if solver_access == "snapshot":
+            snapshot = (
+                model._solve_snapshot()
+                if isinstance(model, _RollingInverseCovariance)
+                else _CovarianceSolveSnapshot(
+                    model._get_cholesky(model.covariance_), _is_precision=False
+                )
+            )
+            solve = snapshot.solve
+        used_queries = queries
+        if query_mode == "dependent":
+            results, used_queries = [], []
+            for query in queries:
+                rhs = query
+                if results:
+                    previous = results[-1]
+                    rhs = query + 0.1 * previous / max(np.linalg.norm(previous), 1.0)
+                used_queries.append(rhs)
+                results.append(solve(rhs))
+            finished = perf_counter()
+        elif packed is None:
+            results = [solve(rhs) for rhs in queries]
             finished = perf_counter()
         else:
-            combined = model.solve(packed)
+            combined = solve(packed)
             finished = perf_counter()
             results = np.split(combined, len(queries), axis=1)
         cpu += process_time() - cpu_start
@@ -93,7 +118,7 @@ def _run(
         fingerprints.append(
             [
                 float(np.sum(result * rhs))
-                for result, rhs in zip(results, queries, strict=True)
+                for result, rhs in zip(results, used_queries, strict=True)
             ]
         )
         if validate:
@@ -101,7 +126,7 @@ def _run(
             np.testing.assert_allclose(
                 model.covariance_, covariance, rtol=1e-10, atol=1e-13
             )
-            rhs = np.concatenate(queries, axis=1)
+            rhs = np.concatenate(used_queries, axis=1)
             actual = np.concatenate(results, axis=1)
             factor = sla.cholesky(covariance, lower=True)
             expected = sla.cho_solve((factor, True), rhs)
@@ -141,11 +166,18 @@ def main() -> None:
     parser.add_argument("--rhs-columns", type=int, default=4)
     parser.add_argument(
         "--query-mode",
-        choices=["repeated", "batched"],
+        choices=["repeated", "batched", "dependent"],
         default="repeated",
         help="Batch independent queries into one multi-RHS solve as an additional control.",
     )
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument(
+        "--solver-access",
+        nargs="+",
+        choices=["estimator", "snapshot"],
+        default=["estimator"],
+        help="Include both to rotate regular calls and frozen solver access fairly.",
+    )
     parser.add_argument("--seed", type=int, default=105)
     parser.add_argument(
         "--methods",
@@ -165,6 +197,11 @@ def main() -> None:
             "Use more rolling observations than assets in this timing benchmark"
         )
     methods = args.methods
+    if "snapshot" in args.solver_access and any(
+        method not in ("cached_factor", "inverse") for method in methods
+    ):
+        parser.error("Snapshot comparisons require --methods cached_factor inverse")
+    cases = [(method, access) for access in args.solver_access for method in methods]
     print(
         f"# Python={platform.python_version()}, NumPy={np.__version__}, platform={platform.platform()}"
     )
@@ -179,6 +216,7 @@ def main() -> None:
         "queries",
         "rhs_columns",
         "query_mode",
+        "solver_access",
         "method",
         "update_ms",
         "solve_ms",
@@ -188,6 +226,7 @@ def main() -> None:
         "max_total_ms",
         "speedup_vs_fresh",
         "speedup_vs_cached",
+        "speedup_vs_estimator",
         "max_residual",
         "max_forward_error",
         "n_precision_updates",
@@ -208,23 +247,22 @@ def main() -> None:
             for count in args.queries:
                 queries = all_queries[:count]
                 checked = {
-                    method: _run(
+                    (method, access): _run(
                         X,
                         queries,
                         window=window,
                         method=method,
                         validate=True,
                         query_mode=args.query_mode,
+                        solver_access=access,
                     )
-                    for method in methods
+                    for method, access in cases
                 }
-                timings = {method: [] for method in methods}
+                timings = {case: [] for case in cases}
                 for repeat in range(args.repeats):
-                    order = (
-                        methods[repeat % len(methods) :]
-                        + methods[: repeat % len(methods)]
-                    )
-                    for method in order:
+                    order = cases[repeat % len(cases) :] + cases[: repeat % len(cases)]
+                    for method, access in order:
+                        case = (method, access)
                         result = _run(
                             X,
                             queries,
@@ -232,33 +270,28 @@ def main() -> None:
                             method=method,
                             validate=False,
                             query_mode=args.query_mode,
+                            solver_access=access,
                         )
                         np.testing.assert_allclose(
                             result["fingerprints"],
-                            checked[method]["fingerprints"],
+                            checked[case]["fingerprints"],
                             rtol=1e-12,
                             atol=1e-10,
                         )
-                        timings[method].append(result)
-                fresh = (
-                    median(r["total_ms"] for r in timings["fresh_factor"])
-                    if "fresh_factor" in timings
-                    else None
-                )
-                cached = (
-                    median(r["total_ms"] for r in timings["cached_factor"])
-                    if "cached_factor" in timings
-                    else None
-                )
-                for method in methods:
+                        timings[case].append(result)
+                for method, access in cases:
+                    case = (method, access)
+                    fresh = timings.get(("fresh_factor", access))
+                    cached = timings.get(("cached_factor", access))
+                    estimator = timings.get((method, "estimator"))
                     result = {
-                        name: checked[method][name]
+                        name: checked[case][name]
                         for name in fields
-                        if name in checked[method]
+                        if name in checked[case]
                     }
                     result.update(
                         {
-                            name: median(r[name] for r in timings[method])
+                            name: median(r[name] for r in timings[case])
                             for name in ("update_ms", "solve_ms", "total_ms", "cpu_ms")
                         }
                     )
@@ -269,14 +302,21 @@ def main() -> None:
                         queries=count,
                         rhs_columns=args.rhs_columns,
                         query_mode=args.query_mode,
+                        solver_access=access,
                         method=method,
-                        min_total_ms=min(r["total_ms"] for r in timings[method]),
-                        max_total_ms=max(r["total_ms"] for r in timings[method]),
-                        speedup_vs_fresh=fresh / result["total_ms"]
+                        min_total_ms=min(r["total_ms"] for r in timings[case]),
+                        max_total_ms=max(r["total_ms"] for r in timings[case]),
+                        speedup_vs_fresh=median(r["total_ms"] for r in fresh)
+                        / result["total_ms"]
                         if fresh is not None
                         else None,
-                        speedup_vs_cached=cached / result["total_ms"]
+                        speedup_vs_cached=median(r["total_ms"] for r in cached)
+                        / result["total_ms"]
                         if cached is not None
+                        else None,
+                        speedup_vs_estimator=median(r["total_ms"] for r in estimator)
+                        / result["total_ms"]
+                        if estimator is not None
                         else None,
                     )
                     writer.writerow(
