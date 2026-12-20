@@ -129,9 +129,10 @@ def test_zero_weight_extremes_do_not_affect_centering(
     )
     weights = np.array([0.0, 0.0, 1.0, 1.0, 1.0])
     expected = estimator().fit(X[2:])
+    options = {"store_cholesky": True} if estimator is EmpiricalCovariance else {}
     with np.errstate(over="raise", invalid="raise"):
-        batch = estimator(window_size=window).fit(X, sample_weight=weights)
-        streamed = estimator(window_size=window)
+        batch = estimator(window_size=window, **options).fit(X, sample_weight=weights)
+        streamed = estimator(window_size=window, **options)
         for start in range(0, len(X), chunk):
             streamed.partial_fit(
                 X[start : start + chunk], sample_weight=weights[start : start + chunk]
@@ -145,3 +146,29 @@ def test_zero_weight_extremes_do_not_affect_centering(
         )
         assert result.n_samples_seen_ == len(X)
         assert result.n_observations_ == len(X)
+
+
+@pytest.mark.parametrize(
+    "factory, attribute", [(EmpiricalMu, "mu_"), (EmpiricalCovariance, "covariance_")]
+)
+@pytest.mark.parametrize("window", [None, 7])
+@pytest.mark.parametrize("factor", [1.0, 1e200])
+def test_weighted_to_unweighted_row_and_block_updates(
+    factory, attribute, window, factor
+):
+    X = np.random.default_rng(108).normal(size=(30, 3))
+    weights = np.r_[np.full(10, factor), np.ones(20)]
+    row_model = factory(window_size=window).fit(X[:10], sample_weight=weights[:10])
+    block_model = factory(window_size=window).fit(X[:10], sample_weight=weights[:10])
+    for i in range(10, len(X)):
+        row_model.partial_fit(X[i : i + 1])
+    block_model.partial_fit(X[10:])
+    retained = X if window is None else X[-window:]
+    w = weights if window is None else weights[-window:]
+    expected = (
+        np.average(retained, axis=0, weights=w)
+        if factory is EmpiricalMu
+        else np.cov(retained, rowvar=False, aweights=w / w.max())
+    )
+    for model in (row_model, block_model):
+        np.testing.assert_allclose(getattr(model, attribute), expected, atol=1e-12)

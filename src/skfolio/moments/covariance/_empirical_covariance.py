@@ -317,22 +317,27 @@ class EmpiricalCovariance(BaseCovariance):
             self, X, first_call=first_call, allow_new_assets=self.allow_new_assets
         )
         weights = (
-            np.ones(len(X))
+            None
             if sample_weight is None
             else _validate_sample_weight(sample_weight, n_observations=len(X))
         )
         retained_weights = (
-            weights if self.window_size is None else weights[-self.window_size :]
+            weights
+            if self.window_size is None or weights is None
+            else weights[-self.window_size :]
         )
-        if reset and not np.any(retained_weights > 0):
+        if reset and retained_weights is not None and not np.any(retained_weights > 0):
             raise ValueError("sample_weight must contain at least one positive weight.")
         if reset:
-            if self.ddof >= len(retained_weights):
+            n_retained = (
+                len(X) if self.window_size is None else min(len(X), self.window_size)
+            )
+            if self.ddof >= n_retained:
                 raise ValueError(
                     "ddof must be strictly less than the number of observations"
                 )
-            if sample_weight is not None:
-                normalized = retained_weights / retained_weights.max()
+            if retained_weights is not None:
+                normalized = retained_weights / np.max(retained_weights)
                 mass = float(normalized.sum())
                 correction = (
                     mass - int(self.ddof) * float(normalized @ normalized) / mass
@@ -354,7 +359,10 @@ class EmpiricalCovariance(BaseCovariance):
             or previous_masked is not None
         ):
             return self._update_masked(
-                X, weights=weights, mask=mask, first_call=first_call
+                X,
+                weights=np.ones(len(X)) if weights is None else weights,
+                mask=mask,
+                first_call=first_call,
             )
         previous = None if first_call else self._summary
         window = None if first_call else self._window

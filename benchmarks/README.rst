@@ -28,6 +28,30 @@ also remain part of the estimator cost; ``--no-nearest`` separates their impact.
 No fixed speed threshold is suitable for CI. This measures estimator updates,
 not full prior history storage or portfolio optimization.
 
+Comparison with unchanged upstream
+----------------------------------
+
+Use a separate, unchanged upstream checkout to measure the benefit against the
+code users currently run, rather than only against this branch's batch path::
+
+    PYTHONPATH=src python benchmarks/benchmark_incremental_empirical.py \
+        --upstream-root /path/to/upstream-checkout --updates 1500 --repeats 3
+
+Each checkout runs in an isolated Python process with the same interpreter and
+installed dependencies. The source revisions are printed. Measurement order
+alternates between checkouts; process startup, imports and warmup are excluded.
+Final moments are compared across revisions as well as across batch/online paths.
+Use an unchanged upstream checkout and avoid concurrent tests or other benchmarks.
+
+``upstream_speedup`` is upstream batch time divided by incremental time; above
+one favors incremental updates. ``batch_over_upstream`` is the new batch time
+divided by upstream batch time; above one indicates a batch regression. The
+ordinary ``speedup`` column compares batch and online within the current branch.
+These are medians, not fixed performance guarantees. Report regressions as well
+as improvements, particularly for small windows where validation and buffering
+can cost more than recomputing a mean.
+
+
 Update plus inference
 ---------------------
 

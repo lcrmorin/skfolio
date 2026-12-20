@@ -37,6 +37,8 @@ class _RollingWindow:
         capacity = len(self.values)
         n_expired = max(0, self.count + n_new - capacity)
         start = (self.position - self.count) % capacity
+        if start + n_expired <= capacity:
+            return self.values[start : start + n_expired]
         indices = (start + np.arange(n_expired)) % capacity
         return self.values[indices]
 
@@ -96,6 +98,8 @@ class _RollingWindow:
         capacity = len(self.values)
         count = max(0, self.count + n_new - capacity)
         start = (self.position - self.count) % capacity
+        if start + count <= capacity:
+            return self.weights[start : start + count]
         return self.weights[(start + np.arange(count)) % capacity]
 
 
@@ -116,7 +120,7 @@ class _EmpiricalSummary:
     def from_block(
         cls,
         X: FloatArray,
-        weights: FloatArray,
+        weights: FloatArray | None,
         *,
         covariance: bool,
         origin: FloatArray | None = None,
@@ -124,36 +128,54 @@ class _EmpiricalSummary:
     ) -> _EmpiricalSummary:
         """Compute stable moments without normalizing incoming blocks independently."""
         n_rows = len(X)
-        positive = weights > 0
-        n_positive = int(np.count_nonzero(positive))
-        if n_positive < n_rows:
-            # Excluded rows must not set the origin or enter floating-point arithmetic.
-            X, weights = X[positive], weights[positive]
+        n_assets = X.shape[1]
+        if weights is None:
+            n_positive = n_rows
+            scale = 1.0 if scale is None else scale
+            w = None
+            mass = n_rows / scale
+            squared_mass = n_rows * (1.0 / scale) ** 2
+        else:
+            positive = weights > 0
+            n_positive = int(np.count_nonzero(positive))
+            if n_positive < n_rows:
+                # Excluded rows never set the origin or enter arithmetic.
+                X, weights = X[positive], weights[positive]
+            if scale is None:
+                scale = float(np.max(weights)) if n_positive else 1.0
+            w = weights / scale
+            mass = float(w.sum())
+            squared_mass = float(w @ w)
         if origin is None:
-            origin = X[0].copy() if n_positive else np.zeros(X.shape[1])
-        if scale is None:
-            scale = float(np.max(weights)) if n_positive else 1.0
-        w = weights / scale
-        mass = float(w.sum())
-        shifted = X - origin
-        mean = (w @ shifted) / mass if mass > 0 else np.zeros(X.shape[1])
-        scatter = None
-        if covariance:
-            deviations = (shifted - mean) * np.sqrt(w)[:, None]
-            scatter = deviations.T @ deviations
-        return cls(
-            origin,
-            mean,
-            scatter,
-            mass,
-            float(w @ w),
-            scale,
-            n_rows,
-            n_positive,
-        )
+            origin = X[0].copy() if n_positive else np.zeros(n_assets)
+        if mass <= 0:
+            mean = np.zeros(n_assets)
+            scatter = np.zeros((n_assets, n_assets)) if covariance else None
+        elif n_positive == 1:
+            mean = X[0] - origin
+            scatter = np.zeros((n_assets, n_assets)) if covariance else None
+        else:
+            shifted = X - origin
+            mean = (
+                (np.ones(n_positive) @ shifted) / n_positive
+                if w is None
+                else (w @ shifted) / mass
+            )
+            scatter = None
+            if covariance:
+                # Center in place in the owned scratch array, not the caller's data.
+                shifted -= mean
+                if w is not None:
+                    shifted *= np.sqrt(w)[:, None]
+                scatter = shifted.T @ shifted
+                if w is None and scale != 1.0:
+                    scatter /= scale
+        return cls(origin, mean, scatter, mass, squared_mass, scale, n_rows, n_positive)
 
     def rescaled(self, scale: float) -> _EmpiricalSummary:
         """Rescale masses and scatter, keeping all relative observation weights."""
+        if self.scale == scale:
+            return self
         ratio = self.scale / scale
         return _EmpiricalSummary(
             self.origin,
@@ -164,6 +186,51 @@ class _EmpiricalSummary:
             scale,
             self.n_rows,
             self.n_positive,
+        )
+
+    def add_row(
+        self, row: FloatArray, weight: float, *, subtract: bool
+    ) -> _EmpiricalSummary:
+        """Apply one Welford update without constructing a zero scatter matrix."""
+        sign = -1 if subtract else 1
+        n_rows = self.n_rows + sign
+        if weight == 0:
+            return _EmpiricalSummary(
+                self.origin,
+                self.mean,
+                self.scatter,
+                self.mass,
+                self.squared_mass,
+                self.scale,
+                n_rows,
+                self.n_positive,
+            )
+        w = weight / self.scale
+        mass = self.mass + sign * w
+        n_positive = self.n_positive + sign
+        squared_mass = max(0.0, self.squared_mass + sign * w * w)
+        origin = self.origin
+        if mass <= 0 or n_positive == 0:
+            mean = np.zeros_like(self.mean)
+            scatter = None if self.scatter is None else np.zeros_like(self.scatter)
+            mass = squared_mass = 0.0
+        elif self.mass == 0:
+            origin = row.copy()
+            mean = np.zeros_like(self.mean)
+            scatter = None if self.scatter is None else np.zeros_like(self.scatter)
+        else:
+            delta = row - origin - self.mean
+            mean = self.mean + (sign * w / mass) * delta
+            scatter = (
+                None
+                if self.scatter is None
+                else (
+                    self.scatter
+                    + (sign * w * self.mass / mass) * np.outer(delta, delta)
+                )
+            )
+        return _EmpiricalSummary(
+            origin, mean, scatter, mass, squared_mass, self.scale, n_rows, n_positive
         )
 
     def combine(
@@ -202,7 +269,7 @@ class _EmpiricalSummary:
 
 def _advance_summary(
     X: FloatArray,
-    weights: FloatArray,
+    weights: FloatArray | None,
     *,
     previous: _EmpiricalSummary | None,
     window: _RollingWindow | None,
@@ -227,14 +294,17 @@ def _advance_summary(
         data, w = X, weights
         if not rebuild and window is not None:
             data = np.concatenate((window.array(), X))
-            w = np.concatenate((window.weight_array(), weights))
+            w = np.concatenate(
+                (window.weight_array(), np.ones(len(X)) if weights is None else weights)
+            )
         if window_size is not None:
-            data, w = data[-window_size:], w[-window_size:]
+            data = data[-window_size:]
+            w = None if w is None else w[-window_size:]
         return _EmpiricalSummary.from_block(data, w, covariance=covariance), [], 0, True
 
     if previous is None:
         raise RuntimeError("An incremental update requires existing moments.")
-    scale = max(previous.scale, float(np.max(weights)))
+    scale = max(previous.scale, 1.0 if weights is None else float(np.max(weights)))
     state = previous.rescaled(scale)
     modifications: list[tuple[FloatArray, bool]] = []
     blocks = []
@@ -242,17 +312,32 @@ def _advance_summary(
         blocks.append((expired, old_weights, True))
     blocks.append((X, weights, False))
     for block, raw_weights, subtract in blocks:
+        if len(block) == 1 and not factors:
+            state = state.add_row(
+                block[0],
+                1.0 if raw_weights is None else float(raw_weights[0]),
+                subtract=subtract,
+            )
+            continue
         incoming = _EmpiricalSummary.from_block(
             block, raw_weights, covariance=covariance, origin=state.origin, scale=scale
         )
         result = state.combine(incoming, subtract=subtract)
         if factors and incoming.mass > 0:
+            if raw_weights is not None:
+                positive = raw_weights > 0
+                block, raw_weights = block[positive], raw_weights[positive]
+            root_weights = np.sqrt(
+                (1.0 if raw_weights is None else raw_weights) / scale
+            )
             if assume_centered:
-                vectors = block * np.sqrt(raw_weights / scale)[:, None]
+                vectors = block * (
+                    root_weights if raw_weights is None else root_weights[:, None]
+                )
             else:
-                vectors = (block - state.origin - incoming.mean) * np.sqrt(
-                    raw_weights / scale
-                )[:, None]
+                vectors = (block - state.origin - incoming.mean) * (
+                    root_weights if raw_weights is None else root_weights[:, None]
+                )
                 if result.mass > 0:
                     delta = (incoming.mean - state.mean) * np.sqrt(
                         state.mass * incoming.mass / result.mass

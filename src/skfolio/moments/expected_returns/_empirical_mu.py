@@ -212,14 +212,16 @@ class EmpiricalMu(BaseMu):
         if self.window_size is not None:
             _validate_positive_integer(self.window_size, "window_size")
         weights = (
-            np.ones(len(X))
+            None
             if sample_weight is None
             else _validate_sample_weight(sample_weight, n_observations=len(X))
         )
         retained_weights = (
-            weights if self.window_size is None else weights[-self.window_size :]
+            weights
+            if self.window_size is None or weights is None
+            else weights[-self.window_size :]
         )
-        if reset and not np.any(retained_weights > 0):
+        if reset and retained_weights is not None and not np.any(retained_weights > 0):
             raise ValueError("sample_weight must contain at least one positive weight.")
         mask = _validate_mask(X=X, mask=active_mask, name="active_mask")
         previous_masked = None if first_call else self._masked_summary
@@ -230,7 +232,10 @@ class EmpiricalMu(BaseMu):
             or previous_masked is not None
         ):
             return self._update_masked(
-                X, weights=weights, mask=mask, first_call=first_call
+                X,
+                weights=np.ones(len(X)) if weights is None else weights,
+                mask=mask,
+                first_call=first_call,
             )
         previous = None if first_call else self._summary
         window = None if first_call else self._window
