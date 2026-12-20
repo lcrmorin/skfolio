@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import numbers
+from dataclasses import dataclass
 
 import numpy as np
 import scipy.linalg as sla
@@ -16,6 +17,42 @@ from skfolio.moments._empirical import _EmpiricalSummary
 from skfolio.moments.covariance._empirical_covariance import EmpiricalCovariance
 from skfolio.typing import ArrayLike, FloatArray
 from skfolio.utils.stats import safe_cholesky
+
+
+def _validate_rhs(rhs: ArrayLike, n_assets: int) -> FloatArray:
+    """Validate each solve input, even when its covariance was checked earlier."""
+    values = skv.check_array(rhs, ensure_2d=False, dtype=float)
+    if values.ndim not in (1, 2) or values.shape[0] != n_assets:
+        raise ValueError("rhs must have one row per fitted asset.")
+    return values
+
+
+@dataclass(frozen=True, slots=True)
+class _CovarianceSolveSnapshot:
+    """Private fixed-covariance solver for repeated, possibly dependent queries.
+
+    Construction owns a read-only copy of an already checked precision or lower
+    Cholesky factor. Later estimator updates or mutations cannot change this solve
+    problem. The caller must take a new snapshot to use an updated covariance.
+    This does not bypass estimator covariance validation or inverse audits.
+    """
+
+    _matrix: FloatArray
+    _is_precision: bool
+
+    def __post_init__(self) -> None:
+        matrix = skv.check_array(self._matrix, dtype=float, order="F", copy=True)
+        if matrix.shape[0] != matrix.shape[1]:
+            raise ValueError("A solve snapshot requires a square matrix.")
+        matrix.setflags(write=False)
+        object.__setattr__(self, "_matrix", matrix)
+
+    def solve(self, rhs: ArrayLike) -> FloatArray:
+        """Solve against the fixed snapshot while validating every new RHS."""
+        values = _validate_rhs(rhs, len(self._matrix))
+        if self._is_precision:
+            return self._matrix @ values
+        return sla.cho_solve((self._matrix, True), values, check_finite=False)
 
 
 def _precision_modify(
@@ -234,12 +271,30 @@ class _RollingInverseCovariance(EmpiricalCovariance):
     def solve(self, rhs: ArrayLike) -> FloatArray:
         """Reuse a checked precision for finite systems; otherwise use the base solver."""
         skv.check_is_fitted(self, "covariance_")
-        if not self._has_current_precision():
+        precision: FloatArray | None = getattr(self, "_precision", None)
+        if precision is None or not self._has_current_precision():
             return super().solve(rhs)
-        values = skv.check_array(rhs, ensure_2d=False, dtype=float)
-        if values.ndim not in (1, 2) or values.shape[0] != self.n_features_in_:
-            raise ValueError("rhs must have one row per fitted asset.")
-        return self._precision @ values
+        values = _validate_rhs(rhs, self.n_features_in_)
+        return precision @ values
+
+    def _solve_snapshot(self) -> _CovarianceSolveSnapshot:
+        """Freeze this covariance's solver; subsequent updates need a new snapshot.
+
+        Unlike solve(), the returned object deliberately solves the old system
+        after the estimator changes. Singular/repaired states use the same safe
+        Cholesky fallback as solve(). This is a private experimental interface.
+        """
+        skv.check_is_fitted(self, "covariance_")
+        precision: FloatArray | None = getattr(self, "_precision", None)
+        if precision is not None and self._has_current_precision():
+            return _CovarianceSolveSnapshot(precision, _is_precision=True)
+        if not np.isfinite(self.covariance_).all():
+            raise ValueError(
+                "Covariance must be finite before solving a linear system."
+            )
+        return _CovarianceSolveSnapshot(
+            self._get_cholesky(self.covariance_), _is_precision=False
+        )
 
     def score(self, X_test: ArrayLike, y: None = None) -> float:
         """Gaussian scoring with the checked precision and matching log determinant."""
