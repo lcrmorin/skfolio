@@ -202,6 +202,16 @@ portfolio optimization. Changing ``window_size``, ``ddof`` or ``assume_centered`
 requires a new ``fit``. Constant assets still raise the existing nonpositive-variance
 error after warmup.
 
+Batch ``fit`` rejects an invalid global ``ddof`` or insufficient total positive
+weight even when an asset mask is supplied. Individual assets with genuinely
+missing history may still remain in warmup. An all-True mask is equivalent to
+omitting the mask on complete data.
+
+Zero-weight observations still advance the rolling window but do not participate
+in centering or moment arithmetic. Complete-data single-row updates use a direct
+weighted Welford step; block updates use centered moment merges. Missing data and
+asset exits require more expensive pairwise bookkeeping.
+
 Rolling updates periodically rebuild centered moments from their buffer and rebuild
 when a departing weight would leave numerically unstable residual mass. Expanding
 moments do not retain raw historical returns.
