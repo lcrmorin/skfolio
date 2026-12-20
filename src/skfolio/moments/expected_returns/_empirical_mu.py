@@ -225,7 +225,7 @@ class EmpiricalMu(BaseMu):
         previous_masked = None if first_call else self._masked_summary
         if (
             expanded
-            or mask is not None
+            or (mask is not None and not mask.all())
             or np.isnan(X).any()
             or previous_masked is not None
         ):

@@ -179,3 +179,45 @@ def test_batch_rejects_zero_weight_window_consistently(estimator, missing):
         X[6, 1] = np.nan
     with pytest.raises(ValueError, match="positive weight"):
         estimator(window_size=5).fit(X, sample_weight=np.r_[np.ones(5), np.zeros(5)])
+
+
+@pytest.mark.parametrize("mask", [None, "all", "exit"])
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize(
+    "ddof, weights, message",
+    [(3, None, "ddof"), (1, [1, 0, 0], "effective observations")],
+)
+def test_invalid_batch_weights_and_ddof_rejected_before_mask_dispatch(
+    mask, missing, ddof, weights, message
+):
+    X = np.array([[0.01, 0.02], [0.02, 0.04], [0.03, 0.01]])
+    if missing:
+        X[0, 1] = np.nan
+    active = None if mask is None else np.ones_like(X, dtype=bool)
+    if mask == "exit":
+        active[0, 1] = False
+    with pytest.raises(ValueError, match=message):
+        EmpiricalCovariance(ddof=ddof).fit(X, sample_weight=weights, active_mask=active)
+
+
+@pytest.mark.parametrize(
+    "factory, attribute", [(EmpiricalMu, "mu_"), (EmpiricalCovariance, "covariance_")]
+)
+def test_all_true_mask_preserves_dense_fit_and_update(factory, attribute):
+    X = np.random.default_rng(42).normal(size=(30, 3))
+    model = factory(window_size=10).fit(
+        X[:15], active_mask=np.ones((15, 3), dtype=bool)
+    )
+    model.partial_fit(X[15:], active_mask=np.ones((15, 3), dtype=bool))
+    expected = factory(window_size=10).fit(X)
+    np.testing.assert_allclose(
+        getattr(model, attribute), getattr(expected, attribute), atol=1e-14
+    )
+    assert model._masked_summary is None
+
+
+def test_batch_keeps_genuine_asset_warmup():
+    X = np.array([[0.01, np.nan], [0.02, np.nan], [0.03, 0.04]])
+    model = EmpiricalCovariance().fit(X, sample_weight=[1, 1, 1])
+    np.testing.assert_allclose(model.covariance_[0, 0], 1e-4)
+    assert np.isnan(model.covariance_[1]).all()
