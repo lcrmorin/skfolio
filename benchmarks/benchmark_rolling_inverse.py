@@ -1,7 +1,8 @@
 """Compare repeated rolling solves with fresh factors, cached factors and inverses.
 
-Run with PYTHONPATH=src. All methods retain the usual covariance safety checks.
-Validation and diagnostics are outside timing; no benchmark writes package state.
+Run with PYTHONPATH=src. The nearest option controls covariance validation/repair;
+input checks and inverse safeguards remain. Validation and diagnostics are outside
+timing; no benchmark writes package state.
 """
 
 # Copyright (c) 2023-2026
@@ -45,14 +46,14 @@ class _RefactorCovariance(EmpiricalCovariance):
         self._factor_rebuilds += 1
 
 
-def _model(method: str, window: int) -> EmpiricalCovariance:
-    """Construct comparable estimators without bypassing covariance repair."""
+def _model(method: str, window: int, *, nearest: bool = True) -> EmpiricalCovariance:
+    """Construct comparable estimators with an explicit covariance-repair policy."""
     if method == "inverse":
-        return _RollingInverseCovariance(window_size=window)
+        return _RollingInverseCovariance(window_size=window, nearest=nearest)
     if method == "cached_factor":
-        return _RefactorCovariance(window_size=window)
+        return _RefactorCovariance(window_size=window, nearest=nearest)
     return EmpiricalCovariance(
-        window_size=window, store_cholesky=method == "rank_cholesky"
+        window_size=window, store_cholesky=method == "rank_cholesky", nearest=nearest
     )
 
 
@@ -65,13 +66,14 @@ def _run(
     validate: bool,
     query_mode: str,
     solver_access: str = "estimator",
+    nearest: bool = True,
 ) -> dict:
     """Measure updates and repeated solves separately and verify independent references."""
-    model = _model(method, window).fit(X[:window])
+    model = _model(method, window, nearest=nearest).fit(X[:window])
     updates = solves = cpu = 0.0
     packed = np.concatenate(queries, axis=1) if query_mode == "batched" else None
     fingerprints = []
-    max_residual = max_forward = 0.0
+    max_residual = max_forward = max_covariance_error = 0.0
     counters = (
         "n_precision_updates_",
         "n_precision_rebuilds_",
@@ -126,6 +128,10 @@ def _run(
             np.testing.assert_allclose(
                 model.covariance_, covariance, rtol=1e-10, atol=1e-13
             )
+            max_covariance_error = max(
+                max_covariance_error,
+                float(np.max(np.abs(model.covariance_ - covariance))),
+            )
             rhs = np.concatenate(used_queries, axis=1)
             actual = np.concatenate(results, axis=1)
             factor = sla.cholesky(covariance, lower=True)
@@ -150,6 +156,7 @@ def _run(
         fingerprints=np.asarray(fingerprints),
         max_residual=max_residual,
         max_forward_error=max_forward,
+        max_covariance_error=max_covariance_error,
         **{
             name.removesuffix("_"): getattr(model, name, 0) - initial[name]
             for name in counters
@@ -171,6 +178,13 @@ def main() -> None:
         help="Batch independent queries into one multi-RHS solve as an additional control.",
     )
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument(
+        "--nearest",
+        nargs="+",
+        choices=["true", "false"],
+        default=["true"],
+        help="Compare the covariance validation/repair path on and off in one run.",
+    )
     parser.add_argument(
         "--solver-access",
         nargs="+",
@@ -198,10 +212,16 @@ def main() -> None:
         )
     methods = args.methods
     if "snapshot" in args.solver_access and any(
-        method not in ("cached_factor", "inverse") for method in methods
+        method not in ("cached_factor", "rank_cholesky", "inverse")
+        for method in methods
     ):
-        parser.error("Snapshot comparisons require --methods cached_factor inverse")
-    cases = [(method, access) for access in args.solver_access for method in methods]
+        parser.error("Snapshot comparisons exclude fresh_factor; use cached_factor")
+    cases = [
+        (method, access, nearest == "true")
+        for access in args.solver_access
+        for method in methods
+        for nearest in args.nearest
+    ]
     print(
         f"# Python={platform.python_version()}, NumPy={np.__version__}, platform={platform.platform()}"
     )
@@ -218,6 +238,7 @@ def main() -> None:
         "query_mode",
         "solver_access",
         "method",
+        "nearest",
         "update_ms",
         "solve_ms",
         "total_ms",
@@ -227,8 +248,10 @@ def main() -> None:
         "speedup_vs_fresh",
         "speedup_vs_cached",
         "speedup_vs_estimator",
+        "speedup_vs_nearest",
         "max_residual",
         "max_forward_error",
+        "max_covariance_error",
         "n_precision_updates",
         "n_precision_rebuilds",
         "n_precision_fallbacks",
@@ -247,7 +270,7 @@ def main() -> None:
             for count in args.queries:
                 queries = all_queries[:count]
                 checked = {
-                    (method, access): _run(
+                    (method, access, nearest): _run(
                         X,
                         queries,
                         window=window,
@@ -255,14 +278,25 @@ def main() -> None:
                         validate=True,
                         query_mode=args.query_mode,
                         solver_access=access,
+                        nearest=nearest,
                     )
-                    for method, access in cases
+                    for method, access, nearest in cases
                 }
+                for method, access, nearest in cases:
+                    if not nearest and (method, access, True) in checked:
+                        np.testing.assert_allclose(
+                            checked[(method, access, False)]["fingerprints"],
+                            checked[(method, access, True)]["fingerprints"],
+                            rtol=1e-12,
+                            atol=1e-10,
+                        )
                 timings = {case: [] for case in cases}
                 for repeat in range(args.repeats):
                     order = cases[repeat % len(cases) :] + cases[: repeat % len(cases)]
-                    for method, access in order:
-                        case = (method, access)
+                    if repeat % 2:
+                        order = order[::-1]
+                    for method, access, nearest in order:
+                        case = (method, access, nearest)
                         result = _run(
                             X,
                             queries,
@@ -271,6 +305,7 @@ def main() -> None:
                             validate=False,
                             query_mode=args.query_mode,
                             solver_access=access,
+                            nearest=nearest,
                         )
                         np.testing.assert_allclose(
                             result["fingerprints"],
@@ -279,11 +314,12 @@ def main() -> None:
                             atol=1e-10,
                         )
                         timings[case].append(result)
-                for method, access in cases:
-                    case = (method, access)
-                    fresh = timings.get(("fresh_factor", access))
-                    cached = timings.get(("cached_factor", access))
-                    estimator = timings.get((method, "estimator"))
+                for method, access, nearest in cases:
+                    case = (method, access, nearest)
+                    fresh = timings.get(("fresh_factor", access, nearest))
+                    cached = timings.get(("cached_factor", access, nearest))
+                    estimator = timings.get((method, "estimator", nearest))
+                    nearest_reference = timings.get((method, access, True))
                     result = {
                         name: checked[case][name]
                         for name in fields
@@ -304,6 +340,7 @@ def main() -> None:
                         query_mode=args.query_mode,
                         solver_access=access,
                         method=method,
+                        nearest=nearest,
                         min_total_ms=min(r["total_ms"] for r in timings[case]),
                         max_total_ms=max(r["total_ms"] for r in timings[case]),
                         speedup_vs_fresh=median(r["total_ms"] for r in fresh)
@@ -317,6 +354,12 @@ def main() -> None:
                         speedup_vs_estimator=median(r["total_ms"] for r in estimator)
                         / result["total_ms"]
                         if estimator is not None
+                        else None,
+                        speedup_vs_nearest=median(
+                            r["total_ms"] for r in nearest_reference
+                        )
+                        / result["total_ms"]
+                        if nearest_reference is not None
                         else None,
                     )
                     writer.writerow(
