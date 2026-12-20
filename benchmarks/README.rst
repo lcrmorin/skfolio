@@ -89,3 +89,75 @@ and the constrained solver may dominate total time. ``store_cholesky=False``
 therefore remains the production default. Cached factors are useful when reused
 for multiple inference operations, but the measured end-to-end benefit depends
 on workload, dimensions and hardware.
+
+
+Rolling inverse follow-up (private experiment)
+---------------------------------------------
+
+``_RollingInverseCovariance`` is a private experimental estimator, not an export
+from ``skfolio.moments``. It replaces the older benchmark-only inverse subclass.
+No ``store_precision`` option is added to the public estimators in this follow-up.
+
+The prototype updates the raw weighted moment inverse and its log determinant,
+including the mean-shift terms supplied by the existing empirical engine. It
+rejects unsafe rank downdates, checks an estimated one-norm condition bound on
+each candidate, audits the full inverse residual every 16 rank modifications,
+and rebuilds after at most 128 modifications. These are experimental conservative
+controls, not a universal stability guarantee. By default, inverse candidates
+with condition bound above ``1e8`` or full residual infinity norm above ``1e-9``
+are rejected. Rebuilds use Cholesky solves, not an additional generic inverse.
+
+Warmup has no precision cache. Covariance repair or ill-conditioning uses the
+existing safe-Cholesky inference policy. Missing observations, structural exits,
+re-entry and appended asset columns rebuild rather than reuse a complete-data
+rank update. Snapshot checks prevent use of stale precision after a caller edits
+``covariance_``. ``solve`` and finite-data ``score`` can use the inverse;
+``mahalanobis`` retains its existing factor-based implementation.
+
+Benchmark larger fixed-universe portfolios and repeated solves with::
+
+    PYTHONPATH=src python benchmarks/benchmark_rolling_inverse.py \
+        --assets 100 500 1000 --updates 80 --queries 1 32 --repeats 3
+
+The default rolling window is ``max(252, 2 * n_assets)``. Each query has four
+right-hand-side columns. All methods use identical input data and retain normal
+covariance safety/repair checks. Four methods are compared:
+
+* ``fresh_factor``: incremental moments, refactor for every solve.
+* ``cached_factor``: incremental moments, one fresh factor per update, reused by
+  all solves. This is the main practical baseline for repeated queries.
+* ``rank_cholesky``: the existing maintained Cholesky option.
+* ``inverse``: the guarded rolling-inverse prototype.
+
+Update time, solve time and total time are separate columns. Speedups compare
+against both fresh and cached factors; a speedup over repeated factorization alone
+is not enough to justify a production inverse. An untimed validation pass compares
+every query at every update with independently recomputed NumPy covariance and
+SciPy Cholesky solves, including forward error and scaled residuals. Timed runs
+check fingerprints against that validation pass outside timing. Initial fit,
+validation, diagnostics and data generation are excluded; BLAS uses one thread,
+method order rotates, and medians are reported. Do not run competing tests while
+measuring performance.
+
+The default 80 updates include precision rebuilding (128 rank changes are reached
+in 64 ordinary centered row updates). They do not cover a full moment-buffer
+refresh for the larger windows. To measure that cost as well, use at least one
+full window of updates; a smaller complete-cycle run is::
+
+    PYTHONPATH=src python benchmarks/benchmark_rolling_inverse.py \
+        --assets 100 --updates 300 --queries 1 32 --repeats 3
+
+Tests separately cover long rolling streams, weighted scale changes, loss and
+recovery of rank, singular warmup, stale covariance, failed updates, missing data,
+asset membership changes, and forced residual-audit/downdate failures. Neither
+benchmark demonstrates a constrained ``MeanRisk`` speedup: its solver does not
+consume the maintained inverse directly.
+
+When the queries are independent and already available together, also measure
+``--query-mode batched``. It sends all right-hand sides through one solve per
+update, including for the cached-factor baseline. This separates inverse benefits
+from avoidable per-call validation/cache-check overhead. Dependent sequential
+queries cannot necessarily use this optimization. For example::
+
+    PYTHONPATH=src python benchmarks/benchmark_rolling_inverse.py \
+        --assets 100 500 1000 --updates 80 --queries 32 --query-mode batched --repeats 3
