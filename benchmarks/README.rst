@@ -204,3 +204,36 @@ freshly recomputed rolling covariance outside timing. ``speedup_vs_cached`` uses
 the same access mode; ``speedup_vs_estimator`` compares each method with its own
 regular-call path. These query chains are a synthetic solve workload, not an
 end-to-end MeanRisk speed measurement. Also retain the independent batched control.
+
+Nearest-validation comparison
+-----------------------------
+
+Use ``--nearest true false`` to compare validation/repair settings on identical
+complete-data streams, with cases rotated and their order reversed on alternate
+repeats. ``true`` remains the default. For example::
+
+    PYTHONPATH=src python benchmarks/benchmark_rolling_inverse.py \
+        --assets 100 500 1000 --updates 64 --queries 32 --repeats 3 \
+        --methods cached_factor rank_cholesky inverse --solver-access snapshot \
+        --query-mode dependent --nearest true false
+
+``cached_factor`` freshly factors each updated covariance once; ``rank_cholesky``
+maintains its Cholesky factor using rank updates; ``inverse`` maintains the guarded
+inverse. Each receives the same reusable snapshot interface. Snapshot copies and
+validation count toward solve time. Report both update time and update-plus-solve
+time, including CPU time and repeat spread.
+
+The independent validation pass checks every covariance and solve against NumPy
+batch covariance and SciPy solves before timing. Timed outputs are compared with
+validated fingerprints outside timing, and fingerprints for the two nearest modes
+are compared directly. ``max_covariance_error`` records the largest covariance
+entry error; ``speedup_vs_nearest`` compares with the same method/access and
+``nearest=True``. Existing comparator ratios always use the same nearest setting.
+
+On these well-conditioned normal-data inputs both nearest settings should give
+numerically equivalent results. ``nearest=False`` also disables repair, so this is
+not evidence of equivalent behavior for indefinite pairwise covariance or rank
+loss. Input validation, unsafe downdate rejection, inverse condition/residual checks
+and scheduled rebuilds remain enabled. With 64 centered row updates the inverse
+refresh is exercised; a 300-update / 252-window run also covers the longer Cholesky
+refresh interval and the moment-window refresh. No production default is changed.
