@@ -239,15 +239,33 @@ class EmpiricalMu(BaseMu):
             )
         previous = None if first_call else self._summary
         window = None if first_call else self._window
-        state, _, since_refresh, _ = _advance_summary(
-            X,
-            weights,
-            previous=previous,
-            window=window,
-            window_size=self.window_size,
-            since_refresh=0 if first_call else self._since_refresh,
-            covariance=False,
-        )
+        if reset and weights is None:
+            # Keep the upstream batch reduction; initialize streaming moments at
+            # that mean instead of allocating and reducing a centered data copy.
+            retained = X if self.window_size is None else X[-self.window_size :]
+            location = retained.mean(axis=0)
+            n_rows = len(retained)
+            state = _EmpiricalSummary(
+                origin=location,
+                mean=np.zeros_like(location),
+                scatter=None,
+                mass=float(n_rows),
+                squared_mass=float(n_rows),
+                scale=1.0,
+                n_rows=n_rows,
+                n_positive=n_rows,
+            )
+            since_refresh = 0
+        else:
+            state, _, since_refresh, _ = _advance_summary(
+                X,
+                weights,
+                previous=previous,
+                window=window,
+                window_size=self.window_size,
+                since_refresh=0 if first_call else self._since_refresh,
+                covariance=False,
+            )
         if reset and state.mass <= 0:
             raise ValueError("sample_weight must contain at least one positive weight.")
         if first_call:
