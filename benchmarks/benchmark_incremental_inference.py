@@ -18,117 +18,19 @@ from statistics import median
 from time import perf_counter
 
 import numpy as np
-import sklearn.utils.validation as skv
 from threadpoolctl import threadpool_limits
 
 from skfolio.moments import EmpiricalCovariance, EmpiricalMu
-from skfolio.moments._empirical import _EmpiricalSummary
+from skfolio.moments.covariance._rolling_inverse import _RollingInverseCovariance
 from skfolio.optimization import MeanRisk
 from skfolio.prior import EmpiricalPrior
-from skfolio.typing import ArrayLike, FloatArray
-
-
-class _InverseCovariance(EmpiricalCovariance):
-    """Finite-data Sherman-Morrison comparator sharing the same moment updates.
-
-    Update the inverse of the *raw* centered moment matrix, then apply the
-    covariance denominator. Rebuild on unstable downdates, repairs, and every
-    256 calls. This comparator intentionally has no public API or support promise.
-    """
-
-    def _factor_candidate(
-        self,
-        *,
-        previous: _EmpiricalSummary | None,
-        state: _EmpiricalSummary,
-        modifications: list[tuple[FloatArray, bool]],
-        rebuilt: bool,
-    ) -> None:
-        inverse = getattr(self, "_raw_inverse", None)
-        self._inverse_candidate = None
-        if rebuilt or previous is None or inverse is None:
-            return
-        if getattr(self, "_inverse_age", 0) >= 256:
-            return
-        ratio = previous.scale / state.scale
-        inverse = inverse / ratio
-        logdet = self._raw_logdet + len(inverse) * np.log(ratio)
-        for vector, subtract in modifications:
-            product = inverse @ vector
-            sign = -1 if subtract else 1
-            correction = sign * float(vector @ product)
-            denominator = 1 + correction
-            if not np.isfinite(denominator) or denominator <= 1e-10:
-                return
-            inverse = inverse - (sign / denominator) * np.outer(product, product)
-            logdet += np.log1p(correction)
-        if np.isfinite(inverse).all():
-            self._inverse_candidate = (inverse + inverse.T) * 0.5
-            self._candidate_logdet = logdet
-
-    def _store_factor(
-        self,
-        *,
-        raw_moment: FloatArray,
-        denominator: float,
-        candidate: FloatArray | None = None,
-    ) -> None:
-        self.cholesky_ = self._raw_cholesky = None
-        self._raw_inverse = self._precision = None
-        if denominator <= 0 or not np.isfinite(self.covariance_).all():
-            return
-        inverse = getattr(self, "_inverse_candidate", None)
-        if inverse is None:
-            self._inverse_age = 0
-            try:
-                factor = np.linalg.cholesky(raw_moment)
-                inverse = np.linalg.solve(raw_moment, np.eye(len(raw_moment)))
-                logdet = 2 * np.log(np.diag(factor)).sum()
-            except np.linalg.LinAlgError:
-                inverse, logdet = None, np.nan
-        else:
-            self._inverse_age = getattr(self, "_inverse_age", 0) + 1
-            logdet = self._candidate_logdet
-        self._raw_inverse, self._raw_logdet = inverse, logdet
-        if inverse is not None and np.array_equal(
-            raw_moment / denominator, self.covariance_
-        ):
-            self._precision = inverse * denominator
-            self._logdet = logdet - len(inverse) * np.log(denominator)
-        else:
-            # Repaired covariance may not admit subsequent raw inverse updates.
-            factor = np.linalg.cholesky(self.covariance_)
-            self._precision = np.linalg.solve(self.covariance_, np.eye(len(factor)))
-            self._logdet = 2 * np.log(np.diag(factor)).sum()
-
-    def score(self, X_test: ArrayLike, y: None = None) -> float:
-        """Gaussian likelihood using the maintained precision and log determinant."""
-        if self._precision is None:
-            return super().score(X_test, y)
-        data = skv.validate_data(self, X_test, reset=False, dtype=float)
-        centered = data - self.location_
-        distances = np.sum((centered @ self._precision) * centered, axis=1)
-        return float(
-            -0.5 * (self._logdet + distances.mean() + data.shape[1] * np.log(2 * np.pi))
-        )
-
-    def solve(self, rhs: ArrayLike) -> FloatArray:
-        """Multiply by the maintained inverse for the finite benchmark problem."""
-        if self._precision is None:
-            return super().solve(rhs)
-        values = np.asarray(rhs, dtype=float)
-        if (
-            values.ndim not in (1, 2)
-            or values.shape[0] != self.n_features_in_
-            or not np.isfinite(values).all()
-        ):
-            raise ValueError("Invalid right-hand side")
-        return self._precision @ values
+from skfolio.typing import FloatArray
 
 
 def _estimator(method: str, window: int | None, nearest: bool) -> EmpiricalCovariance:
-    cls = _InverseCovariance if method == "inverse" else EmpiricalCovariance
-    return cls(
+    if method == "inverse":
+        return _RollingInverseCovariance(window_size=window, nearest=nearest)
+    return EmpiricalCovariance(
         window_size=window,
         nearest=nearest,
         store_cholesky=method in ("cholesky", "inverse"),
@@ -186,7 +88,7 @@ def stress_check() -> None:
         X = rng.normal(size=(350, 4))
         if correlated:
             X[:, -1] = X[:, 0] + 1e-3 * X[:, -1]
-        model = _InverseCovariance(window_size=31, store_cholesky=True).fit(X[:31])
+        model = _RollingInverseCovariance(window_size=31).fit(X[:31])
         for stop in range(32, len(X) + 1):
             model.partial_fit(X[stop - 1 : stop])
             direct = EmpiricalCovariance().fit(X[stop - 31 : stop])
@@ -204,9 +106,7 @@ def stress_check() -> None:
     X[6:, -1] = X[6:, 0]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        model = _InverseCovariance(window_size=6, store_cholesky=True).partial_fit(
-            X[:1]
-        )
+        model = _RollingInverseCovariance(window_size=6).partial_fit(X[:1])
         assert model._precision is None
         for row in X[1:]:
             model.partial_fit(row[None, :])
