@@ -14,6 +14,7 @@ import argparse
 import csv
 import platform
 import sys
+from collections.abc import Sequence
 from statistics import median
 from time import perf_counter, process_time
 
@@ -59,7 +60,7 @@ def _model(method: str, window: int, *, nearest: bool = True) -> EmpiricalCovari
 
 def _run(
     X: FloatArray,
-    queries: list[FloatArray],
+    queries: Sequence[FloatArray],
     *,
     window: int,
     method: str,
@@ -92,7 +93,9 @@ def _run(
                 model._solve_snapshot()
                 if isinstance(model, _RollingInverseCovariance)
                 else _CovarianceSolveSnapshot(
-                    model._get_cholesky(model.covariance_), _is_precision=False
+                    model._get_cholesky(model.covariance_),
+                    model.covariance_,
+                    _is_precision=False,
                 )
             )
             solve = snapshot.solve
@@ -239,6 +242,7 @@ def main() -> None:
         "solver_access",
         "method",
         "nearest",
+        "checked_queries",
         "update_ms",
         "solve_ms",
         "total_ms",
@@ -341,6 +345,7 @@ def main() -> None:
                         solver_access=access,
                         method=method,
                         nearest=nearest,
+                        checked_queries=access == "snapshot" or method == "inverse",
                         min_total_ms=min(r["total_ms"] for r in timings[case]),
                         max_total_ms=max(r["total_ms"] for r in timings[case]),
                         speedup_vs_fresh=median(r["total_ms"] for r in fresh)
