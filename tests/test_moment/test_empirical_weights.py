@@ -114,3 +114,34 @@ def test_weight_metadata_routing():
         np.cov(X, rowvar=False, aweights=weights),
         atol=1e-13,
     )
+
+
+@pytest.mark.parametrize(
+    "estimator, attribute", [(EmpiricalMu, "mu_"), (EmpiricalCovariance, "covariance_")]
+)
+@pytest.mark.parametrize("chunk", [1, 2, 5])
+@pytest.mark.parametrize("window", [None, 5])
+def test_zero_weight_extremes_do_not_affect_centering(
+    estimator, attribute, chunk, window
+):
+    X = np.array(
+        [[1e308, -1e308], [-1e308, 1e308], [0.01, 0.02], [0.02, 0.04], [0.03, 0.01]]
+    )
+    weights = np.array([0.0, 0.0, 1.0, 1.0, 1.0])
+    expected = estimator().fit(X[2:])
+    with np.errstate(over="raise", invalid="raise"):
+        batch = estimator(window_size=window).fit(X, sample_weight=weights)
+        streamed = estimator(window_size=window)
+        for start in range(0, len(X), chunk):
+            streamed.partial_fit(
+                X[start : start + chunk], sample_weight=weights[start : start + chunk]
+            )
+    for result in (batch, streamed):
+        np.testing.assert_allclose(
+            getattr(result, attribute),
+            getattr(expected, attribute),
+            rtol=1e-13,
+            atol=1e-16,
+        )
+        assert result.n_samples_seen_ == len(X)
+        assert result.n_observations_ == len(X)

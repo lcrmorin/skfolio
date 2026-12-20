@@ -123,10 +123,16 @@ class _EmpiricalSummary:
         scale: float | None = None,
     ) -> _EmpiricalSummary:
         """Compute stable moments without normalizing incoming blocks independently."""
+        n_rows = len(X)
+        positive = weights > 0
+        n_positive = int(np.count_nonzero(positive))
+        if n_positive < n_rows:
+            # Excluded rows must not set the origin or enter floating-point arithmetic.
+            X, weights = X[positive], weights[positive]
         if origin is None:
-            origin = X[0].copy()
+            origin = X[0].copy() if n_positive else np.zeros(X.shape[1])
         if scale is None:
-            scale = float(np.max(weights)) or 1.0
+            scale = float(np.max(weights)) if n_positive else 1.0
         w = weights / scale
         mass = float(w.sum())
         shifted = X - origin
@@ -142,8 +148,8 @@ class _EmpiricalSummary:
             mass,
             float(w @ w),
             scale,
-            len(X),
-            int(np.count_nonzero(weights)),
+            n_rows,
+            n_positive,
         )
 
     def rescaled(self, scale: float) -> _EmpiricalSummary:
