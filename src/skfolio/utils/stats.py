@@ -14,7 +14,7 @@ import math
 import random
 import warnings
 from enum import auto
-from typing import overload
+from typing import cast, overload
 
 import cvxpy as cp
 import numpy as np
@@ -797,7 +797,8 @@ def minimize_relative_weight_deviation(
             " information"
         ) from error
 
-    return w.value
+    # The variable above is a dense real vector and a solution was found.
+    return cast(FloatArray, w.value)
 
 
 def combination_by_index(idx: int, n: int, k: int) -> IntArray:
