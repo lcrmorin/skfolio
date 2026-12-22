@@ -1,6 +1,13 @@
 Incremental empirical moments
 =============================
 
+This benchmark suite covers public incremental moments and an integrated private
+rolling-inverse prototype. ``EmpiricalMu`` and ``EmpiricalCovariance`` provide
+``partial_fit``; optional Cholesky maintenance belongs to ``EmpiricalCovariance``.
+``_RollingInverseCovariance`` reuses the same moment engine for experiments but is
+not a public estimator or a new default. The private prototype and its safeguards
+are described under "Guarded rolling inverse" below.
+
 From the repository root, using the development environment::
 
     PYTHONPATH=src python benchmarks/benchmark_incremental_empirical.py
@@ -73,8 +80,9 @@ positive-definite checks/repair.
 
 Methods are ``batch`` (full recomputation), ``moments`` (incremental moments with
 fresh inference factors), ``cholesky`` (maintained factors), and ``inverse``
-(experimental Sherman-Morrison updates). The inverse comparator shares production
-moment accumulation but is private to the benchmark. It updates the raw precision
+(experimental Sherman-Morrison updates). The inverse comparator uses the private
+``_RollingInverseCovariance`` implementation and shares production moment
+accumulation. It updates the raw precision
 and log determinant, rebuilds on unstable removals/repair and periodically, and is
 not offered as a supported covariance estimator. It does not expose a factor for
 constrained optimization, so it is only compared on scoring and linear solves.
@@ -91,12 +99,12 @@ for multiple inference operations, but the measured end-to-end benefit depends
 on workload, dimensions and hardware.
 
 
-Rolling inverse follow-up (private experiment)
----------------------------------------------
+Guarded rolling inverse (private experiment)
+-------------------------------------------
 
 ``_RollingInverseCovariance`` is a private experimental estimator, not an export
 from ``skfolio.moments``. It replaces the older benchmark-only inverse subclass.
-No ``store_precision`` option is added to the public estimators in this follow-up.
+No ``store_precision`` option is added to the public estimators.
 
 The prototype updates the raw weighted moment inverse and its log determinant,
 including the mean-shift terms supplied by the existing empirical engine. It
@@ -171,7 +179,7 @@ for a focused comparison without repeating the other two controls.
 Private solver snapshots and dependent queries
 ---------------------------------------------
 
-The inverse follow-up also provides a private ``_solve_snapshot()`` experiment.
+The inverse prototype also provides a private ``_solve_snapshot()`` experiment.
 It owns read-only copies of the covariance and current precision or Cholesky
 factor. Fallback factors are condition-screened; every actual solve is checked
 per RHS against a relative infinity residual of 1e-9, including zero RHSs.

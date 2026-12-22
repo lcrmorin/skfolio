@@ -1,7 +1,7 @@
 """Update plus inference benchmarks, with an experimental inverse-update comparator.
 
 Run with PYTHONPATH=src. Outputs CSV; no data or repository files are changed.
-Sherman-Morrison is deliberately benchmark-only, not a supported estimator.
+The shared Sherman-Morrison prototype is private, not a supported estimator.
 """
 
 # Copyright (c) 2023-2026

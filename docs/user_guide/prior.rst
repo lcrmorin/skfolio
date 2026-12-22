@@ -231,8 +231,19 @@ factorization for small matrices. Positive-definite checks and constrained
 optimization can dominate runtime. The reproducible scripts in ``benchmarks/``
 compare row/block updates, scoring, linear solves and MeanRisk optimization against
 full recomputation. They verify numerical agreement and report timing rather than
-imposing hardware-dependent speed thresholds. Sherman-Morrison inverse updates are
-included only as an experimental benchmark comparator.
+imposing hardware-dependent speed thresholds.
+
+The same moment engine is used by a private rolling-inverse prototype for
+Sherman-Morrison experiments. It is not exported from ``skfolio.moments`` and does
+not add a public ``store_precision`` option. Its condition screening, per-query
+residual checks and periodic full inverse audits are complementary: a small solve
+residual alone does not establish that the covariance is well-conditioned.
+Unsafe inference raises explicitly; it does not silently regularize the matrix.
+These experimental checks do not change the public covariance estimator's
+inference policy. See ``benchmarks/README.rst`` for the repeated-solve comparisons
+and singular/near-singular stability audit. The inverse is not used by MeanRisk's
+optimization solver, and the benchmarks do not establish a general optimization
+speedup.
 
 
 Black & Litterman
