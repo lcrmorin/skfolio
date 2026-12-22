@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 import numpy as np
+import scipy.linalg as sla
 import sklearn.base as skb
 import sklearn.utils.validation as skv
 
@@ -203,7 +204,7 @@ class BaseCovariance(skb.BaseEstimator, ABC):
             covariance = self.covariance_
         if np.isfinite(X_test).all():
             _, n_assets = X_test.shape
-            chol = safe_cholesky(covariance=covariance)
+            chol = self._get_cholesky(covariance)
             d2 = _squared_mahalanobis_dist_from_cholesky(
                 X_test, cholesky=chol, mean=mean
             )
@@ -319,7 +320,9 @@ class BaseCovariance(skb.BaseEstimator, ABC):
         else:
             covariance = self.covariance_
         if np.isfinite(X).all():
-            distances = squared_mahalanobis_dist(X, covariance, mean=mean)
+            distances = _squared_mahalanobis_dist_from_cholesky(
+                X, cholesky=self._get_cholesky(covariance), mean=mean
+            )
             return float(distances[0]) if is_1d else distances  # ty: ignore[not-subscriptable]
 
         distances = _mahalanobis_observed_subspaces(X, covariance, mean)
@@ -328,6 +331,42 @@ class BaseCovariance(skb.BaseEstimator, ABC):
         if is_1d:
             return float(distances[0])
         return distances
+
+    def solve(self, rhs: ArrayLike) -> FloatArray:
+        """Solve a covariance linear system using a stored factor when available.
+
+        Parameters
+        ----------
+        rhs : array-like of shape (n_assets,) or (n_assets, n_right_hand_sides)
+            Finite right-hand side. All fitted assets must be investable.
+
+        Returns
+        -------
+        solution : ndarray
+            Solution with the same shape as `rhs`. Singular matrices use the
+            same regularized Cholesky fallback as `score` and `mahalanobis`.
+        """
+        skv.check_is_fitted(self, "covariance_")
+        rhs = skv.check_array(rhs, ensure_2d=False, dtype=float)
+        if rhs.ndim not in (1, 2) or rhs.shape[0] != len(self.covariance_):
+            raise ValueError("rhs must have one row per fitted asset.")
+        if not np.isfinite(self.covariance_).all():
+            raise ValueError(
+                "Covariance must be finite before solving a linear system."
+            )
+        return sla.cho_solve((self._get_cholesky(self.covariance_), True), rhs)
+
+    def _get_cholesky(self, covariance: FloatArray) -> FloatArray:
+        """Reuse a factor only while its matrix snapshot still matches the input."""
+        factor = getattr(self, "cholesky_", None)
+        snapshot = getattr(self, "_factor_covariance", None)
+        if (
+            factor is not None
+            and snapshot is not None
+            and np.array_equal(snapshot, covariance)
+        ):
+            return factor
+        return safe_cholesky(covariance)
 
     def _sanity_check(self, covariance: FloatArray) -> None:
         """Perform a sanity check on the covariance matrix by verifying that all

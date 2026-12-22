@@ -995,7 +995,8 @@ class MeanRisk(ConvexOptimization):
 
         This method allows for streaming/online updates. The prior estimator and any
         configured uncertainty set estimators must implement `partial_fit` (e.g.,
-        priors using exponentially weighted moments or online factor models).
+        the default empirical prior, exponentially weighted moments or online factor
+        models).
 
         The optimization problem is solved fresh on each call using the updated
         moments from the prior estimator.

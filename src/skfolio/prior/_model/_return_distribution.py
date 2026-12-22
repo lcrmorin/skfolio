@@ -204,6 +204,18 @@ class ReturnDistribution:
             factor_model=factor_model,
         )
 
+    def _cache_cholesky(self, factor: FloatArray) -> None:
+        """Seed the square-root cache with a matching factor supplied by the prior.
+
+        Internal callers must ensure the factor belongs to this covariance. Copy
+        it so subsequent estimator updates cannot alter this distribution.
+        """
+        factor = factor.copy()
+        factor.setflags(write=False)
+        object.__setattr__(
+            self, "_cholesky_covariance_sqrt", CovarianceSqrt(components=(factor,))
+        )
+
     @cached_property
     def _cholesky_covariance_sqrt(self) -> CovarianceSqrt:
         """Cholesky-based fallback square root, cached per instance."""

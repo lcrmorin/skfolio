@@ -228,6 +228,20 @@ jobs:
           path: test-results.xml
           retention-days: 7
 
+      # Fork repositories keep the report without requiring Codecov account access.
+      # Preserve reports after test failures too, when coverage.xml was produced.
+      - name: Save fork coverage report
+        if: ${{ !cancelled() && github.event.repository.fork == true && matrix.python-version == env.MAIN_PYTHON && matrix.deps == 'latest' }}
+        uses: actions/upload-artifact@v7
+        timeout-minutes: 2
+        with:
+          name: coverage-linux-${{ matrix.python-version }}-${{ matrix.deps }}
+          path: coverage.xml
+          if-no-files-found: error
+          retention-days: 7
+
+      # Codecov remains enabled when the base repository is upstream, including
+      # pull requests originating from forks. Only fork-hosted CI skips this upload.
       # Upload failures block same-repo pull requests, where they reveal an
       # authentication or configuration regression before it reaches `main`.
       # They do not block pushes to `main`, so a Codecov outage cannot hold
@@ -236,7 +250,7 @@ jobs:
       # limits. The step below reports non-blocking failures as a warning.
       - name: Upload coverage to Codecov
         id: codecov
-        if: ${{ matrix.python-version == env.MAIN_PYTHON && matrix.deps == 'latest' }}
+        if: ${{ github.event.repository.fork == false && matrix.python-version == env.MAIN_PYTHON && matrix.deps == 'latest' }}
         uses: codecov/codecov-action@v7
         continue-on-error: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository }}
         with:

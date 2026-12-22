@@ -11,6 +11,7 @@ standard cross-validation. These utilities cover stateful walk-forward evaluatio
 online covariance forecast diagnostics, and online hyper-parameter tuning.
 
 Examples of supported estimators include
+:class:`~skfolio.moments.EmpiricalMu`, :class:`~skfolio.moments.EmpiricalCovariance`,
 :class:`~skfolio.moments.EWMu`, :class:`~skfolio.moments.EWCovariance`,
 :class:`~skfolio.moments.RegimeAdjustedEWCovariance`,
 :class:`~skfolio.prior.EmpiricalPrior` and portfolio
